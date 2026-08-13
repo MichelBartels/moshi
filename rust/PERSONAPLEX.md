@@ -12,7 +12,7 @@ Start from the `rust` directory:
 ```bash
 export HF_TOKEN=hf_...
 cargo run --release --features cuda --bin moshi-backend -- \
-  --config moshi-backend/personaplex.json personaplex
+  --config moshi-backend/personaplex.json persona-plex
 ```
 
 The sample configuration uses HTTPS on port 8998. Missing model, tokenizer,

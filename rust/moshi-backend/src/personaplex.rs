@@ -124,7 +124,13 @@ fn extract_archive(archive: &Path, parent: &Path) -> Result<()> {
 /// Resolve all gated PersonaPlex artifacts through hf-hub. `HF_TOKEN` must
 /// refer to an account that accepted the model license.
 pub async fn download_from_hub(config: &mut Config) -> Result<()> {
-    let api = hf_hub::api::tokio::ApiBuilder::from_env().build()?;
+    let mut api_builder = hf_hub::api::tokio::ApiBuilder::from_env();
+    if let Ok(token) = std::env::var("HF_TOKEN") {
+        if !token.trim().is_empty() {
+            api_builder = api_builder.with_token(Some(token));
+        }
+    }
+    let api = api_builder.build()?;
     let repo = api.model(config.hf_repo.clone());
 
     for target in
