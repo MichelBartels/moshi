@@ -485,11 +485,11 @@ impl BatchState {
 
         let mut text_ids = vec![TEXT_INITIAL_TOKEN; batch_size];
         let mut audio_ids = vec![vec![AUDIO_INITIAL_TOKEN; batch_size]; AUDIO_CODEBOOKS];
-        for lane in 0..batch_size {
-            if let Some(step) = prepared[lane].as_ref() {
+        for (lane, prepared_step) in prepared.iter().enumerate() {
+            if let Some(step) = prepared_step.as_ref() {
                 text_ids[lane] = step.model_input[0];
-                for codebook in 0..AUDIO_CODEBOOKS {
-                    audio_ids[codebook][lane] = step.model_input[1 + codebook];
+                for (codebook, ids) in audio_ids.iter_mut().enumerate() {
+                    ids[lane] = step.model_input[1 + codebook];
                 }
             }
         }
@@ -501,8 +501,8 @@ impl BatchState {
             .collect::<Result<Vec<_>>>()?;
         let token_embeddings = self.model.embed_tokens(&text_ids, &audio_ids)?;
         let mut embedding_rows = Vec::with_capacity(batch_size);
-        for lane in 0..batch_size {
-            let row = match prepared[lane].as_ref().and_then(|step| step.embedding.as_ref()) {
+        for (lane, prepared_step) in prepared.iter().enumerate() {
+            let row = match prepared_step.as_ref().and_then(|step| step.embedding.as_ref()) {
                 Some(embedding) => {
                     if embedding.dims3()? != (1, 1, token_embeddings.dim(2)?) {
                         candle::bail!(
@@ -526,9 +526,9 @@ impl BatchState {
             let Some(step) = prepared[lane].as_ref() else { continue };
             let sampled = self.text_logits_processors[lane].sample(&text_logits.i((lane, 0))?)?;
             selected_text[lane] = if step.provided[0] { step.target[0] } else { sampled };
-            for codebook in 0..AUDIO_CODEBOOKS {
+            for (codebook, forced) in forced_audio[lane].iter_mut().enumerate() {
                 if step.provided[1 + codebook] {
-                    forced_audio[lane][codebook] = Some(step.target[1 + codebook]);
+                    *forced = Some(step.target[1 + codebook]);
                 }
             }
         }
@@ -552,10 +552,9 @@ impl BatchState {
             if !step.provided[0] {
                 lane_state.cache[0][step.target_position] = selected_text[lane];
             }
-            for codebook in 0..AUDIO_CODEBOOKS {
+            for (codebook, &sampled) in sampled_audio[lane].iter().enumerate() {
                 if !step.provided[1 + codebook] {
-                    lane_state.cache[1 + codebook][step.target_position] =
-                        sampled_audio[lane][codebook];
+                    lane_state.cache[1 + codebook][step.target_position] = sampled;
                 }
             }
 
@@ -563,11 +562,11 @@ impl BatchState {
                 let mut audio_tokens = [0u32; AUDIO_CODEBOOKS];
                 let text_position = (lane_state.offset - MAX_DELAY + DELAYS[0]) % DELAY_CACHE_LEN;
                 let text_token = lane_state.cache[0][text_position];
-                for codebook in 0..AUDIO_CODEBOOKS {
+                for (codebook, audio_token) in audio_tokens.iter_mut().enumerate() {
                     let stream = 1 + codebook;
                     let position =
                         (lane_state.offset - MAX_DELAY + DELAYS[stream]) % DELAY_CACHE_LEN;
-                    audio_tokens[codebook] = lane_state.cache[stream][position];
+                    *audio_token = lane_state.cache[stream][position];
                 }
                 outputs[lane] = Some(StepOutput { text_token, audio_tokens });
             }
