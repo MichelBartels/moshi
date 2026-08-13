@@ -176,6 +176,16 @@ impl Config {
         s
     }
 
+    /// Architecture used by NVIDIA PersonaPlex 7B v1.
+    ///
+    /// PersonaPlex keeps Moshi's 7B main transformer and sixteen input audio
+    /// streams, but expands the DepFormer to sixteen slices. During live
+    /// generation the first eight slices generate assistant audio and the
+    /// final eight are teacher-forced with the user's audio tokens.
+    pub fn personaplex_7b() -> Self {
+        Self::v0_1_streaming(16)
+    }
+
     pub fn v0_1_asr() -> Self {
         let mut s = Self::v0_1();
         s.audio_codebooks = 8;
@@ -626,6 +636,79 @@ impl DepFormer {
         }
         Ok(tokens)
     }
+
+    /// Batched DepFormer sampling with independent random streams and
+    /// teacher-forcing masks for every lane.
+    ///
+    /// The DepFormer has no persistent state between model frames, so the
+    /// codebook dimension is evaluated sequentially while all active batch
+    /// lanes are evaluated together. Inactive lanes do not advance their RNG.
+    pub fn sample_batched(
+        &mut self,
+        xs: &Tensor,
+        text_tokens: &[u32],
+        forced_audio_tokens: &[Vec<Option<u32>>],
+        logits_processors: &mut [candle_transformers::generation::LogitsProcessor],
+        active: &[bool],
+    ) -> Result<Vec<Vec<u32>>> {
+        use crate::streaming::StreamingModule;
+
+        let batch_size = xs.dim(0)?;
+        if text_tokens.len() != batch_size
+            || forced_audio_tokens.len() != batch_size
+            || logits_processors.len() != batch_size
+            || active.len() != batch_size
+        {
+            candle::bail!(
+                "invalid batched DepFormer inputs: batch={batch_size} text={} forced={} lp={} active={}",
+                text_tokens.len(),
+                forced_audio_tokens.len(),
+                logits_processors.len(),
+                active.len()
+            )
+        }
+        for (batch_idx, forced) in forced_audio_tokens.iter().enumerate() {
+            if forced.len() != self.slices.len() {
+                candle::bail!(
+                    "invalid forced-token count for batch lane {batch_idx}: {} != {}",
+                    forced.len(),
+                    self.slices.len()
+                )
+            }
+        }
+
+        let dev = xs.device();
+        let mut tokens = vec![Vec::with_capacity(self.slices.len()); batch_size];
+        let mut last_tokens = text_tokens.to_vec();
+        for slice_idx in 0..self.slices.len() {
+            if slice_idx == 0 {
+                self.slices[slice_idx].transformer.reset_state();
+            } else {
+                let (lhs, rhs) = self.slices.split_at_mut(slice_idx);
+                rhs[0].transformer.copy_state(&lhs[slice_idx - 1].transformer)?
+            }
+            let slice = &mut self.slices[slice_idx];
+            let projected = slice.linear_in.forward(xs)?;
+            let token_ids = Tensor::from_vec(last_tokens.clone(), (batch_size, 1), dev)?;
+            let token_emb = slice.emb.forward(&token_ids)?;
+            let hidden = projected.broadcast_add(&token_emb)?;
+            let hidden = slice.transformer.forward(&hidden)?;
+            let logits = hidden.apply(&slice.linear_out)?;
+
+            for batch_idx in 0..batch_size {
+                let sampled = if active[batch_idx] {
+                    let lane_logits = logits.i((batch_idx, 0))?;
+                    logits_processors[batch_idx].sample(&lane_logits)?
+                } else {
+                    0
+                };
+                tokens[batch_idx].push(sampled);
+                last_tokens[batch_idx] =
+                    forced_audio_tokens[batch_idx][slice_idx].unwrap_or(sampled);
+            }
+        }
+        Ok(tokens)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -875,7 +958,16 @@ impl LmModel {
             }
             println!();
         }
-        let mut emb = match text_ids.as_ref() {
+        let emb = self.embed_optional_tokens(text_ids.as_ref(), &audio_ids)?;
+        self.forward_embeddings(&emb, conditions, mask)
+    }
+
+    fn embed_optional_tokens(
+        &self,
+        text_ids: Option<&Tensor>,
+        audio_ids: &[Option<Tensor>],
+    ) -> Result<Tensor> {
+        let mut emb = match text_ids {
             Some(text_ids) => text_ids.apply(&self.text_emb)?,
             None => {
                 let device = self.text_emb.embeddings().device();
@@ -889,6 +981,33 @@ impl LmModel {
                 emb = (emb + e)?
             }
         }
+        Ok(emb)
+    }
+
+    /// Embed one text stream and all audio streams for a fixed batch.
+    pub fn embed_tokens(&self, text_ids: &Tensor, audio_ids: &[Tensor]) -> Result<Tensor> {
+        if audio_ids.len() != self.audio_embs.len() {
+            candle::bail!(
+                "unexpected number of audio streams {} != {}",
+                audio_ids.len(),
+                self.audio_embs.len()
+            )
+        }
+        let audio_ids = audio_ids.iter().cloned().map(Some).collect::<Vec<_>>();
+        self.embed_optional_tokens(Some(text_ids), &audio_ids)
+    }
+
+    /// Run the main transformer from already-summed input embeddings.
+    ///
+    /// PersonaPlex uses this path to replay the small, precomputed voice
+    /// prompt embeddings distributed with the model.
+    pub fn forward_embeddings(
+        &mut self,
+        embeddings: &Tensor,
+        conditions: Option<&crate::conditioner::Condition>,
+        mask: &StreamMask,
+    ) -> Result<(Tensor, Tensor)> {
+        let mut emb = embeddings.clone();
         if let Some(conditions) = conditions {
             match conditions {
                 crate::conditioner::Condition::AddToInput(v) => emb = emb.broadcast_add(v)?,
@@ -1001,6 +1120,22 @@ impl LmModel {
         Ok(sample)
     }
 
+    pub fn depformer_sample_batched(
+        &mut self,
+        xs: &Tensor,
+        text_tokens: &[u32],
+        forced_audio_tokens: &[Vec<Option<u32>>],
+        logits_processors: &mut [candle_transformers::generation::LogitsProcessor],
+        active: &[bool],
+    ) -> Result<Option<Vec<Vec<u32>>>> {
+        match self.depformer.as_mut() {
+            None => Ok(None),
+            Some(depformer) => depformer
+                .sample_batched(xs, text_tokens, forced_audio_tokens, logits_processors, active)
+                .map(Some),
+        }
+    }
+
     pub fn reset_batch_idx(&mut self, batch_idx: usize, batch_size: usize) -> Result<()> {
         self.transformer.reset_batch_idx(batch_idx, batch_size)
     }
@@ -1055,6 +1190,14 @@ pub fn load_streaming_both_ways<P: AsRef<std::path::Path>>(
 ) -> Result<LmModel> {
     let cfg = Config::v0_1_streaming(16);
     load_lm_model(cfg, model_file, dtype, dev)
+}
+
+pub fn load_personaplex<P: AsRef<std::path::Path>>(
+    model_file: P,
+    dtype: DType,
+    dev: &Device,
+) -> Result<LmModel> {
+    crate::personaplex::load_model(model_file, dtype, dev, None)
 }
 
 pub fn load_vision<P: AsRef<std::path::Path>>(

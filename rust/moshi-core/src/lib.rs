@@ -15,6 +15,7 @@ pub mod lm_generate;
 pub mod lm_generate_multistream;
 pub mod mimi;
 pub mod nn;
+pub mod personaplex;
 pub mod quantization;
 pub mod seanet;
 pub mod streaming;
