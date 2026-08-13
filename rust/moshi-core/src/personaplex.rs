@@ -821,6 +821,16 @@ mod tests {
             let actual = batch.step(&[None, Some(StepInput::live(user))])?;
             assert_eq!(actual[1], expected[0]);
         }
+
+        let mut fresh = BatchState::new(tiny_model(1, &varmap)?, 1);
+        fresh.activate_lane(0, &sampling)?;
+        batch.activate_lane(0, &sampling)?;
+        for step in 0..6u32 {
+            let user = [100 + step; INPUT_AUDIO_CODEBOOKS];
+            let expected = fresh.step(&[Some(StepInput::live(user))])?;
+            let actual = batch.step(&[Some(StepInput::live(user)), None])?;
+            assert_eq!(actual[0], expected[0]);
+        }
         Ok(())
     }
 }
