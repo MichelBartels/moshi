@@ -1,0 +1,18 @@
+{
+  "instance_name": "personaplex-rust",
+  "hf_repo": "nvidia/personaplex-7b-v1",
+  "lm_model_file": "$HOME/models/personaplex/model.safetensors",
+  "text_tokenizer_file": "$HOME/models/personaplex/tokenizer_spm_32k_3.model",
+  "mimi_model_file": "$HOME/models/personaplex/tokenizer-e351c8d8-checkpoint125.safetensors",
+  "voice_prompt_dir": "$HOME/models/personaplex/voices",
+  "static_dir": "$HOME/models/personaplex/dist",
+  "log_dir": "$HOME/models/personaplex/logs",
+  "cert_dir": ".",
+  "addr": "0.0.0.0",
+  "port": 8998,
+  "batch_size": 1,
+  "max_buffer_frames": 3,
+  "default_voice": "NATF0.pt",
+  "default_text_prompt": "You are a wise and friendly teacher. Answer questions or provide advice in a clear and engaging way.",
+  "enforce_realtime": true
+}

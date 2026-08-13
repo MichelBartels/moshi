@@ -8,6 +8,7 @@ use std::str::FromStr;
 
 mod audio;
 mod benchmark;
+mod personaplex;
 mod standalone;
 mod stream_both;
 mod utils;
@@ -61,6 +62,8 @@ pub struct BenchmarkArgs {
 #[derive(Debug, clap::Subcommand)]
 enum Command {
     Standalone(StandaloneArgs),
+    /// Run the PersonaPlex full-duplex backend with one global 80ms batch clock.
+    PersonaPlex(StandaloneArgs),
     Benchmark(BenchmarkArgs),
 }
 
@@ -150,6 +153,15 @@ async fn main() -> Result<()> {
                 }
             }
             standalone::run(&standalone_args, &config).await?;
+        }
+        Command::PersonaPlex(standalone_args) => {
+            let mut config = personaplex::Config::load(&args.config)?;
+            std::fs::create_dir_all(&config.log_dir)?;
+            let _guard =
+                tracing_init(&config.log_dir, &config.instance_name, &args.log_level, args.silent)?;
+            tracing::info!("starting PersonaPlex process with pid {}", std::process::id());
+            personaplex::download_from_hub(&mut config).await?;
+            personaplex::run(&standalone_args, &config).await?;
         }
         Command::Benchmark(standalone_args) => {
             let config = stream_both::Config::load(&args.config)?;

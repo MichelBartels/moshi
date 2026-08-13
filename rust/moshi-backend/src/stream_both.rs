@@ -224,7 +224,7 @@ impl MsgType {
     }
 }
 
-pub struct MsgSender {
+pub(crate) struct MsgSender {
     pw: ogg::PacketWriter<'static, Vec<u8>>,
     encoder: opus::Encoder,
     out_pcm: std::collections::VecDeque<f32>,
@@ -234,7 +234,7 @@ pub struct MsgSender {
 }
 
 impl MsgSender {
-    fn new(sender: SplitSink<ws::WebSocket, ws::Message>) -> Result<Self> {
+    pub(crate) fn new(sender: SplitSink<ws::WebSocket, ws::Message>) -> Result<Self> {
         let encoder = opus::Encoder::new(24000, opus::Channels::Mono, opus::Application::Voip)?;
         // Not sure what the appropriate buffer size would be here.
         let out_pcm_buf = vec![0u8; 50_000];
@@ -251,14 +251,14 @@ impl MsgSender {
         Ok(Self { pw, encoder, out_pcm, out_pcm_buf, total_data: 0, sender })
     }
 
-    async fn send_text(&mut self, text: String) -> Result<()> {
+    pub(crate) async fn send_text(&mut self, text: String) -> Result<()> {
         let msg: Vec<u8> = [&[MsgType::Text.to_u8()], text.as_bytes()].concat();
         let msg = ws::Message::Binary(msg.into());
         self.sender.send(msg).await?;
         Ok(())
     }
 
-    async fn send_ready(&mut self) -> Result<()> {
+    pub(crate) async fn send_ready(&mut self) -> Result<()> {
         // The payload is made of two fields.
         // 1. Protocol version (`u32`) - always 0 for now.
         // 2. Model version (`u32`).
@@ -276,7 +276,7 @@ impl MsgSender {
         Ok(())
     }
 
-    async fn send_pcm(&mut self, pcm: Vec<f32>) -> Result<()> {
+    pub(crate) async fn send_pcm(&mut self, pcm: Vec<f32>) -> Result<()> {
         self.out_pcm.extend(pcm.iter());
         self.total_data += pcm.len();
         let nchunks = self.out_pcm.len() / OPUS_ENCODER_FRAME_SIZE;
@@ -677,9 +677,9 @@ impl StreamingModel {
     }
 }
 
-type Handle = tokio::task::JoinHandle<Result<()>>;
+pub(crate) type Handle = tokio::task::JoinHandle<Result<()>>;
 
-fn spawn_recv_loops(
+pub(crate) fn spawn_recv_loops(
     mut receiver: SplitStream<ws::WebSocket>,
     sender: std::sync::mpsc::Sender<Vec<f32>>,
 ) -> Result<(Handle, Handle)> {
