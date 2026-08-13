@@ -52,6 +52,13 @@ Once the server has printed 'standalone worker listening', you can use the web
 UI. By default the rust version uses https so it will be at
 [localhost:8998](https://localhost:8998).
 
+### PersonaPlex server
+
+The Rust backend also supports NVIDIA PersonaPlex with fixed-size batching on
+one global 80 ms inference clock. See [PERSONAPLEX.md](PERSONAPLEX.md) for the
+model-access requirement, configuration, runtime contract, and verification
+commands.
+
 You will get some warnings about the site being unsafe. When using chrome you
 can bypass it by selecting "Details" or "Advanced", then "Visit this unsafe
 site" or "Proceed to localhost (unsafe)".
