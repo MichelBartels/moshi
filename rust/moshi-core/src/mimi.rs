@@ -232,7 +232,7 @@ impl Mimi {
 
     pub fn reset_batch_idx(&mut self, batch_idx: usize, batch_size: usize) -> Result<()> {
         self.encoder_transformer.reset_batch_idx(batch_idx, batch_size)?;
-        self.encoder_transformer.reset_batch_idx(batch_idx, batch_size)?;
+        self.decoder_transformer.reset_batch_idx(batch_idx, batch_size)?;
         self.encoder.reset_batch_idx(batch_idx, batch_size)?;
         self.decoder.reset_batch_idx(batch_idx, batch_size)?;
         self.upsample.reset_batch_idx(batch_idx, batch_size)?;
