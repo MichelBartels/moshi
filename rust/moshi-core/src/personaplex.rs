@@ -190,7 +190,12 @@ impl VoicePrompt {
                 candle::bail!("unexpected voice cache length for stream {stream}")
             }
             for (position, &value) in values.iter().enumerate() {
-                if !(0..=TEXT_INITIAL_TOKEN as i64).contains(&value) {
+                let max_token = if stream == 0 {
+                    TEXT_INITIAL_TOKEN as i64
+                } else {
+                    AUDIO_INITIAL_TOKEN as i64
+                };
+                if !(0..=max_token).contains(&value) {
                     candle::bail!("invalid voice cache token {value}")
                 }
                 delay_cache[stream][position] = value as u32;
@@ -347,6 +352,13 @@ impl LaneState {
                 self.cache[stream][0] = Self::initial_token(stream);
             }
             self.offset = 1;
+            // NVIDIA's step_embeddings initializes the delay cache and then
+            // reuses the same stored embedding for the first model step. A
+            // normal live/audio step instead consumes its first input only to
+            // initialize streaming state.
+            if input.embedding.is_some() {
+                return self.prepare(input);
+            }
             return None;
         }
 
@@ -753,6 +765,23 @@ mod tests {
         assert!(prepared.provided[9]);
         assert_eq!(lane.cache[10][2], 21);
         assert!(lane.provided[10][2]);
+    }
+
+    #[test]
+    fn first_voice_embedding_is_replayed_after_delay_initialization() -> Result<()> {
+        let mut lane = LaneState::new();
+        lane.reset();
+        let embedding = Tensor::zeros((1, 1, 4096), DType::F32, &Device::Cpu)?;
+        let prepared = lane
+            .prepare(&StepInput::voice_embedding(embedding))
+            .expect("voice replay must produce the first model step");
+
+        assert_eq!(lane.offset, 1);
+        assert_eq!(prepared.model_position, 0);
+        assert_eq!(prepared.target_position, 1);
+        assert!(prepared.embedding.is_some());
+        assert!(prepared.provided.into_iter().all(|provided| provided));
+        Ok(())
     }
 
     #[test]
