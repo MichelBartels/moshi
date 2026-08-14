@@ -262,7 +262,7 @@ impl TicketRegistry {
             .reservations
             .iter()
             .flatten()
-            .any(|reservation| reservation.ticket_hash == ticket_hash)
+            .any(|reservation| constant_time_eq(&reservation.ticket_hash, &ticket_hash))
         {
             return Err(TicketIssueError::ServerUnavailable);
         }
@@ -286,9 +286,9 @@ impl TicketRegistry {
             .reservations
             .iter()
             .position(|reservation| {
-                reservation
-                    .as_ref()
-                    .is_some_and(|reservation| reservation.ticket_hash == ticket_hash)
+                reservation.as_ref().is_some_and(|reservation| {
+                    constant_time_eq(&reservation.ticket_hash, &ticket_hash)
+                })
             })
             .ok_or(TicketRedeemError::Invalid)?;
         let reservation = self.reservations[lane].take().unwrap();
@@ -335,7 +335,7 @@ enum Command {
     Reserve {
         ticket_hash: TicketHash,
         claims: TicketClaims,
-        response: tokio::sync::oneshot::Sender<std::result::Result<(), TicketIssueError>>,
+        response: tokio::sync::oneshot::Sender<std::result::Result<SystemTime, TicketIssueError>>,
     },
     Redeem {
         ticket_hash: TicketHash,
@@ -665,10 +665,13 @@ impl Engine {
     fn handle_command(&mut self, command: Command) {
         match command {
             Command::Reserve { ticket_hash, claims, response } => {
+                let issued_at_wall = SystemTime::now();
+                let issued_at = Instant::now();
                 let result = if self.voices.contains_key(&claims.voice) {
                     let active = self.slots.iter().map(Option::is_some).collect::<Vec<_>>();
-                    self.tickets.reserve(&active, ticket_hash, claims, Instant::now()).map(|lane| {
+                    self.tickets.reserve(&active, ticket_hash, claims, issued_at).map(|lane| {
                         tracing::info!(lane, "reserved PersonaPlex batch lane");
+                        issued_at_wall + TICKET_TTL
                     })
                 } else {
                     Err(TicketIssueError::InvalidVoice)
@@ -1011,14 +1014,14 @@ impl Service {
     async fn issue_ticket(
         &self,
         claims: TicketClaims,
-    ) -> std::result::Result<String, TicketIssueError> {
+    ) -> std::result::Result<(String, SystemTime), TicketIssueError> {
         let (ticket, ticket_hash) = generate_ticket();
         let (response, receiver) = tokio::sync::oneshot::channel();
         self.commands
             .send(Command::Reserve { ticket_hash, claims, response })
             .map_err(|_| TicketIssueError::ServerUnavailable)?;
-        receiver.await.map_err(|_| TicketIssueError::ServerUnavailable)??;
-        Ok(ticket)
+        let expires_at = receiver.await.map_err(|_| TicketIssueError::ServerUnavailable)??;
+        Ok((ticket, expires_at))
     }
 
     async fn redeem_ticket(
@@ -1117,8 +1120,7 @@ async fn ticket_handler(
         Err(error) => return api_error(StatusCode::BAD_REQUEST, error),
     };
     match service.issue_ticket(claims).await {
-        Ok(ticket) => {
-            let expires_at = SystemTime::now() + TICKET_TTL;
+        Ok((ticket, expires_at)) => {
             let connect_expires_at_unix_ms =
                 expires_at.duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
             (
