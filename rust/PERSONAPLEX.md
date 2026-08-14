@@ -25,7 +25,9 @@ Set `batch_size` in `moshi-backend/personaplex.json` before starting the
 process. It is deliberately fixed for the lifetime of the engine so every
 tick has stable tensor and KV-cache shapes. `enforce_realtime: true` runs a
 full-batch warm-up through Mimi encode, PersonaPlex, and Mimi decode and refuses
-to serve if a warmed iteration takes 80 ms or more.
+to serve if a warmed iteration takes 80 ms or more. A later transient deadline
+miss is logged and the global clock skips forward; it does not disconnect
+otherwise healthy sessions.
 
 ## Session tickets
 
@@ -54,7 +56,10 @@ response contains an opaque ticket that expires after 30 seconds and a fixed
 The ticket reserves one batch lane, is consumed atomically before the WebSocket
 upgrade, and cannot be replayed. An unused ticket releases its reservation on
 expiration. Every redeemed session is closed and its lane reset five minutes
-after redemption. The raw issuer key and ticket values are never logged.
+after redemption. While the engine has reservations but no active sessions, it
+keeps the configured batch warm so a downclocked GPU cannot fail a client's
+first tick; the cold warm-up latency is paid before ticket issuance completes.
+The raw issuer key and ticket values are never logged.
 
 Set `allowed_origins` to the exact website origins permitted to make WebSocket
 upgrades. An empty list is intended only for development.
