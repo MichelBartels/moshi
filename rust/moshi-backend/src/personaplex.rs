@@ -298,9 +298,14 @@ impl TicketRegistry {
         Ok((lane, reservation.claims))
     }
 
-    #[cfg(test)]
     fn reserved_count(&self) -> usize {
         self.reservations.iter().flatten().count()
+    }
+
+    fn cancel(&mut self, lane: usize) {
+        if let Some(reservation) = self.reservations.get_mut(lane) {
+            *reservation = None;
+        }
     }
 }
 
@@ -426,6 +431,7 @@ struct Engine {
     device: Device,
     max_buffer_samples: usize,
     enforce_realtime: bool,
+    idle_warmup: bool,
 }
 
 impl Engine {
@@ -489,6 +495,7 @@ impl Engine {
             device,
             max_buffer_samples: config.max_buffer_frames * moshi::personaplex::FRAME_SIZE,
             enforce_realtime: config.enforce_realtime,
+            idle_warmup: false,
         };
         let timings = engine.warmup_full_batch()?;
         let fastest = timings.iter().copied().min().context("warm-up produced no timings")?;
@@ -512,71 +519,74 @@ impl Engine {
     /// Exercise the exact live path at configured batch size before the
     /// service accepts clients. This catches OOMs, checkpoint mismatches, and
     /// GPUs that cannot sustain the global 80 ms deadline.
-    fn warmup_full_batch(&mut self) -> Result<Vec<Duration>> {
+    fn warmup_step(&mut self) -> Result<()> {
         let batch_size = self.slots.len();
-        let sampling = moshi::personaplex::SamplingConfig::default();
-        for lane in 0..batch_size {
-            self.batch.activate_lane(lane, &sampling)?;
+        let pcm = Tensor::zeros(
+            (batch_size, 1, moshi::personaplex::FRAME_SIZE),
+            candle::DType::F32,
+            &self.device,
+        )?;
+        let all_active = vec![true; batch_size];
+        let mask = moshi::StreamMask::new(all_active, &self.device)?;
+        let encoded = self.mimi.encode_step(&pcm.into(), &mask)?;
+        let mut inputs =
+            vec![
+                Some(moshi::personaplex::StepInput::live(moshi::personaplex::SILENCE_TOKENS,));
+                batch_size
+            ];
+        if let Some(tokens) = encoded.as_option() {
+            let (_, codebooks, frames) = tokens.dims3()?;
+            if codebooks != moshi::personaplex::INPUT_AUDIO_CODEBOOKS || frames != 1 {
+                anyhow::bail!("warm-up produced unexpected Mimi shape {:?}", tokens.shape())
+            }
+            let tokens = tokens.to_device(&Device::Cpu)?.to_vec3::<u32>()?;
+            for (lane, lane_tokens) in tokens.iter().enumerate() {
+                let user_audio = lane_tokens
+                    .iter()
+                    .map(|codebook| codebook[0])
+                    .collect::<Vec<_>>()
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("invalid warm-up Mimi codebook count"))?;
+                inputs[lane] = Some(moshi::personaplex::StepInput::live(user_audio));
+            }
         }
 
+        let outputs = self.batch.step(&inputs)?;
+        let mut decode_tokens =
+            vec![0u32; batch_size * moshi::personaplex::GENERATED_AUDIO_CODEBOOKS];
+        for (lane, output) in outputs.iter().enumerate() {
+            let audio = output
+                .as_ref()
+                .map(|output| {
+                    output.audio_tokens[..moshi::personaplex::GENERATED_AUDIO_CODEBOOKS]
+                        .try_into()
+                        .expect("fixed PersonaPlex audio codebook count")
+                })
+                .unwrap_or(moshi::personaplex::SILENCE_TOKENS);
+            let offset = lane * moshi::personaplex::GENERATED_AUDIO_CODEBOOKS;
+            decode_tokens[offset..offset + moshi::personaplex::GENERATED_AUDIO_CODEBOOKS]
+                .copy_from_slice(&audio);
+        }
+        let decode_tokens = Tensor::from_vec(
+            decode_tokens,
+            (batch_size, moshi::personaplex::GENERATED_AUDIO_CODEBOOKS, 1),
+            &self.device,
+        )?;
+        self.mimi.decode_step(&decode_tokens.into(), &mask)?;
+        Ok(())
+    }
+
+    fn warmup_full_batch(&mut self) -> Result<Vec<Duration>> {
+        let sampling = moshi::personaplex::SamplingConfig::default();
+        for lane in 0..self.slots.len() {
+            self.batch.activate_lane(lane, &sampling)?;
+        }
         let result = (|| {
             self.device.synchronize()?;
             let mut timings = Vec::with_capacity(WARMUP_MEASURE_STEPS);
             for step in 0..WARMUP_DISCARD_STEPS + WARMUP_MEASURE_STEPS {
                 let started = Instant::now();
-                let pcm = Tensor::zeros(
-                    (batch_size, 1, moshi::personaplex::FRAME_SIZE),
-                    candle::DType::F32,
-                    &self.device,
-                )?;
-                let all_active = vec![true; batch_size];
-                let mask = moshi::StreamMask::new(all_active, &self.device)?;
-                let encoded = self.mimi.encode_step(&pcm.into(), &mask)?;
-                let mut inputs = vec![
-                    Some(moshi::personaplex::StepInput::live(
-                        moshi::personaplex::SILENCE_TOKENS,
-                    ));
-                    batch_size
-                ];
-                if let Some(tokens) = encoded.as_option() {
-                    let (_, codebooks, frames) = tokens.dims3()?;
-                    if codebooks != moshi::personaplex::INPUT_AUDIO_CODEBOOKS || frames != 1 {
-                        anyhow::bail!("warm-up produced unexpected Mimi shape {:?}", tokens.shape())
-                    }
-                    let tokens = tokens.to_device(&Device::Cpu)?.to_vec3::<u32>()?;
-                    for (lane, lane_tokens) in tokens.iter().enumerate() {
-                        let user_audio = lane_tokens
-                            .iter()
-                            .map(|codebook| codebook[0])
-                            .collect::<Vec<_>>()
-                            .try_into()
-                            .map_err(|_| anyhow::anyhow!("invalid warm-up Mimi codebook count"))?;
-                        inputs[lane] = Some(moshi::personaplex::StepInput::live(user_audio));
-                    }
-                }
-
-                let outputs = self.batch.step(&inputs)?;
-                let mut decode_tokens =
-                    vec![0u32; batch_size * moshi::personaplex::GENERATED_AUDIO_CODEBOOKS];
-                for (lane, output) in outputs.iter().enumerate() {
-                    let audio = output
-                        .as_ref()
-                        .map(|output| {
-                            output.audio_tokens[..moshi::personaplex::GENERATED_AUDIO_CODEBOOKS]
-                                .try_into()
-                                .expect("fixed PersonaPlex audio codebook count")
-                        })
-                        .unwrap_or(moshi::personaplex::SILENCE_TOKENS);
-                    let offset = lane * moshi::personaplex::GENERATED_AUDIO_CODEBOOKS;
-                    decode_tokens[offset..offset + moshi::personaplex::GENERATED_AUDIO_CODEBOOKS]
-                        .copy_from_slice(&audio);
-                }
-                let decode_tokens = Tensor::from_vec(
-                    decode_tokens,
-                    (batch_size, moshi::personaplex::GENERATED_AUDIO_CODEBOOKS, 1),
-                    &self.device,
-                )?;
-                self.mimi.decode_step(&decode_tokens.into(), &mask)?;
+                self.warmup_step()?;
                 self.device.synchronize()?;
                 if step >= WARMUP_DISCARD_STEPS {
                     timings.push(started.elapsed());
@@ -585,11 +595,43 @@ impl Engine {
             Ok(timings)
         })();
 
-        for lane in 0..batch_size {
+        for lane in 0..self.slots.len() {
             self.batch.deactivate_lane(lane)?;
         }
         self.mimi.reset_state();
         result
+    }
+
+    fn start_idle_warmup(&mut self) -> Result<()> {
+        if self.idle_warmup {
+            return Ok(());
+        }
+        let sampling = moshi::personaplex::SamplingConfig::default();
+        for lane in 0..self.slots.len() {
+            self.batch.activate_lane(lane, &sampling)?;
+        }
+        self.mimi.reset_state();
+        self.idle_warmup = true;
+        tracing::debug!("started reserved-ticket GPU warm-up");
+        Ok(())
+    }
+
+    fn stop_idle_warmup(&mut self) -> Result<()> {
+        if !self.idle_warmup {
+            return Ok(());
+        }
+        for lane in 0..self.slots.len() {
+            self.batch.deactivate_lane(lane)?;
+        }
+        self.mimi.reset_state();
+        self.idle_warmup = false;
+        tracing::debug!("stopped reserved-ticket GPU warm-up");
+        Ok(())
+    }
+
+    fn run_idle_warmup(&mut self) -> Result<()> {
+        self.start_idle_warmup()?;
+        self.warmup_step()
     }
 
     fn wrap_system_prompt(prompt: &str) -> String {
@@ -630,6 +672,8 @@ impl Engine {
                 "reserved PersonaPlex lane is unavailable".to_string(),
             ));
         }
+        self.stop_idle_warmup()
+            .map_err(|error| TicketRedeemError::Activation(error.to_string()))?;
         let voice = self.voices.get(&claims.voice).cloned().ok_or_else(|| {
             TicketRedeemError::Activation(format!("unknown voice '{}'", claims.voice))
         })?;
@@ -669,10 +713,23 @@ impl Engine {
                 let issued_at = Instant::now();
                 let result = if self.voices.contains_key(&claims.voice) {
                     let active = self.slots.iter().map(Option::is_some).collect::<Vec<_>>();
-                    self.tickets.reserve(&active, ticket_hash, claims, issued_at).map(|lane| {
-                        tracing::info!(lane, "reserved PersonaPlex batch lane");
-                        issued_at_wall + TICKET_TTL
-                    })
+                    match self.tickets.reserve(&active, ticket_hash, claims, issued_at) {
+                        Ok(lane) => {
+                            tracing::info!(lane, "reserved PersonaPlex batch lane");
+                            if self.slots.iter().all(Option::is_none) {
+                                if let Err(error) = self.run_idle_warmup() {
+                                    tracing::error!(?error, "failed to warm GPU for reservation");
+                                    self.tickets.cancel(lane);
+                                    Err(TicketIssueError::ServerUnavailable)
+                                } else {
+                                    Ok(issued_at_wall + TICKET_TTL)
+                                }
+                            } else {
+                                Ok(issued_at_wall + TICKET_TTL)
+                            }
+                        }
+                        Err(error) => Err(error),
+                    }
                 } else {
                     Err(TicketIssueError::InvalidVoice)
                 };
@@ -790,6 +847,11 @@ impl Engine {
     fn run_tick(&mut self, tick_id: u64) -> Result<()> {
         self.drain_commands();
         if self.slots.iter().all(Option::is_none) {
+            if self.tickets.reserved_count() > 0 {
+                self.run_idle_warmup()?;
+            } else {
+                self.stop_idle_warmup()?;
+            }
             return Ok(());
         }
 
