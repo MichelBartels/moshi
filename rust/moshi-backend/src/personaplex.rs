@@ -840,7 +840,7 @@ impl Engine {
                     match self.tickets.reserve(&active, ticket_hash, claims, issued_at) {
                         Ok(lane) => {
                             tracing::info!(lane, "reserved PersonaPlex batch lane");
-                            if self.slots.iter().all(Option::is_none) {
+                            if self.slots.iter().all(Option::is_none) && !self.idle_warmup {
                                 if let Err(error) = self.run_idle_warmup() {
                                     tracing::error!(?error, "failed to warm GPU for reservation");
                                     self.tickets.cancel(lane);
