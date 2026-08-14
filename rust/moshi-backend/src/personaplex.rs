@@ -431,7 +431,6 @@ struct Engine {
     commands: std::sync::mpsc::Receiver<Command>,
     device: Device,
     max_buffer_samples: usize,
-    enforce_realtime: bool,
     idle_warmup: bool,
 }
 
@@ -495,7 +494,6 @@ impl Engine {
             commands,
             device,
             max_buffer_samples: config.max_buffer_frames * moshi::personaplex::FRAME_SIZE,
-            enforce_realtime: config.enforce_realtime,
             idle_warmup: false,
         };
         let timings = engine.warmup_full_batch()?;
@@ -1012,12 +1010,6 @@ impl Engine {
                     elapsed_ms = elapsed.as_secs_f64() * 1000.,
                     "PersonaPlex real-time deadline miss"
                 );
-                if self.enforce_realtime && elapsed >= TICK_PERIOD {
-                    self.fail_all(format!(
-                        "server exceeded the 80ms model deadline ({:.2}ms)",
-                        elapsed.as_secs_f64() * 1000.
-                    ));
-                }
             }
         }
     }
