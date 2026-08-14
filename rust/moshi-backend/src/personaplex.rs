@@ -24,6 +24,7 @@ const TICKET_BYTES: usize = 32;
 const TICKET_TTL: Duration = Duration::from_secs(30);
 const SESSION_DURATION: Duration = Duration::from_secs(5 * 60);
 const SESSION_EXPIRED_CLOSE_CODE: u16 = 4003;
+const MODEL_FAILURE_CLOSE_CODE: u16 = 1011;
 
 fn default_hf_repo() -> String {
     "nvidia/personaplex-7b-v1".to_string()
@@ -1230,6 +1231,7 @@ async fn output_loop(
             }
             EngineOutput::Error(message) => {
                 tracing::error!(%message, "PersonaPlex session error");
+                sender.send_close(MODEL_FAILURE_CLOSE_CODE, "PersonaPlex session failed").await?;
                 break;
             }
         }
@@ -1246,23 +1248,27 @@ async fn handle_socket(
     let (sender, receiver) = socket.split();
     let sender = stream_both::MsgSender::new(sender)?;
     let (pcm_tx, pcm_rx) = std::sync::mpsc::channel();
-    let (recv_socket, recv_decode) = stream_both::spawn_recv_loops(receiver, pcm_tx)?;
+    let (mut recv_socket, mut recv_decode) = stream_both::spawn_recv_loops(receiver, pcm_tx)?;
     let command_tx = service.commands.clone();
-    let forward_pcm = tokio::task::spawn_blocking(move || {
+    let mut forward_pcm = tokio::task::spawn_blocking(move || {
         while let Ok(pcm) = pcm_rx.recv() {
             if command_tx.send(Command::Audio { key, pcm }).is_err() {
                 break;
             }
         }
     });
-    let send_output = tokio::spawn(output_loop(output_rx, sender));
+    let mut send_output = tokio::spawn(output_loop(output_rx, sender));
 
     tokio::select! {
-        result = recv_socket => tracing::debug!(?result, "PersonaPlex websocket receiver ended"),
-        result = recv_decode => tracing::debug!(?result, "PersonaPlex Opus decoder ended"),
-        result = forward_pcm => tracing::debug!(?result, "PersonaPlex PCM forwarder ended"),
-        result = send_output => tracing::debug!(?result, "PersonaPlex sender ended"),
+        result = &mut recv_socket => tracing::debug!(?result, "PersonaPlex websocket receiver ended"),
+        result = &mut recv_decode => tracing::debug!(?result, "PersonaPlex Opus decoder ended"),
+        result = &mut forward_pcm => tracing::debug!(?result, "PersonaPlex PCM forwarder ended"),
+        result = &mut send_output => tracing::debug!(?result, "PersonaPlex sender ended"),
     }
+    recv_socket.abort();
+    recv_decode.abort();
+    forward_pcm.abort();
+    send_output.abort();
     let _ = service.commands.send(Command::Disconnect { key });
     Ok(())
 }
