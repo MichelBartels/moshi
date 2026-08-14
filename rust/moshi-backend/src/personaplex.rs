@@ -22,6 +22,8 @@ const WARMUP_DISCARD_STEPS: usize = 2;
 const WARMUP_MEASURE_STEPS: usize = 4;
 const TICKET_BYTES: usize = 32;
 const TICKET_TTL: Duration = Duration::from_secs(30);
+const SESSION_DURATION: Duration = Duration::from_secs(5 * 60);
+const SESSION_EXPIRED_CLOSE_CODE: u16 = 4003;
 
 fn default_hf_repo() -> String {
     "nvidia/personaplex-7b-v1".to_string()
@@ -191,6 +193,7 @@ enum EngineOutput {
     Ready,
     Text(String),
     Pcm { tick_id: u64, pcm: Vec<f32> },
+    Close { code: u16, reason: &'static str },
     Error(String),
 }
 
@@ -354,6 +357,7 @@ enum SlotMode {
 struct Slot {
     key: SessionKey,
     output: OutputSender,
+    session_expires_at: Instant,
     mode: SlotMode,
     input_pcm: VecDeque<f32>,
     previous_text_token: u32,
@@ -365,6 +369,10 @@ impl Slot {
     fn is_live(&self) -> bool {
         matches!(self.mode, SlotMode::Live)
     }
+}
+
+fn deadline_reached(now: Instant, deadline: Instant) -> bool {
+    now >= deadline
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -637,6 +645,7 @@ impl Engine {
         self.slots[lane] = Some(Slot {
             key,
             output,
+            session_expires_at: Instant::now() + SESSION_DURATION,
             mode: SlotMode::Prompting(moshi::personaplex::PromptCursor::new(voice, text_tokens)),
             input_pcm: VecDeque::new(),
             previous_text_token: moshi::personaplex::TEXT_INITIAL_TOKEN,
@@ -696,8 +705,33 @@ impl Engine {
     }
 
     fn drain_commands(&mut self) {
-        for lane in self.tickets.expire(Instant::now()) {
+        let now = Instant::now();
+        for lane in self.tickets.expire(now) {
             tracing::info!(lane, "expired PersonaPlex batch reservation");
+        }
+        let expired_sessions = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter_map(|(lane, slot)| {
+                slot.as_ref()
+                    .filter(|slot| deadline_reached(now, slot.session_expires_at))
+                    .map(|_| lane)
+            })
+            .collect::<Vec<_>>();
+        for lane in expired_sessions {
+            if let Some(slot) = self.slots[lane].as_ref() {
+                let _ = slot.output.send(EngineOutput::Close {
+                    code: SESSION_EXPIRED_CLOSE_CODE,
+                    reason: "PersonaPlex session expired",
+                });
+                tracing::info!(
+                    lane,
+                    generation = slot.key.generation,
+                    "PersonaPlex session reached its five-minute limit"
+                );
+            }
+            self.release_lane(lane);
         }
         while let Ok(command) = self.commands.try_recv() {
             self.handle_command(command);
@@ -1056,6 +1090,7 @@ struct TicketResponse {
     ticket: String,
     connect_expires_at_unix_ms: u128,
     connect_expires_in_seconds: u64,
+    session_duration_seconds: u64,
 }
 
 #[derive(serde::Serialize)]
@@ -1091,6 +1126,7 @@ async fn ticket_handler(
                     ticket,
                     connect_expires_at_unix_ms,
                     connect_expires_in_seconds: TICKET_TTL.as_secs(),
+                    session_duration_seconds: SESSION_DURATION.as_secs(),
                 }),
             )
                 .into_response()
@@ -1121,6 +1157,10 @@ async fn output_loop(
             EngineOutput::Pcm { tick_id, pcm } => {
                 tracing::trace!(tick_id, samples = pcm.len(), "sending PersonaPlex audio");
                 sender.send_pcm(pcm).await?;
+            }
+            EngineOutput::Close { code, reason } => {
+                sender.send_close(code, reason).await?;
+                break;
             }
             EngineOutput::Error(message) => {
                 tracing::error!(%message, "PersonaPlex session error");
@@ -1317,5 +1357,15 @@ mod tests {
         assert_eq!(decode_ticket("not-a-ticket"), None);
         assert!(constant_time_eq(&secret_hash("correct"), &secret_hash("correct")));
         assert!(!constant_time_eq(&secret_hash("correct"), &secret_hash("incorrect")));
+    }
+
+    #[test]
+    fn session_deadline_is_fixed_at_five_minutes() {
+        assert_eq!(SESSION_DURATION, Duration::from_secs(300));
+        let started = Instant::now();
+        let deadline = started + SESSION_DURATION;
+        assert!(!deadline_reached(deadline - Duration::from_nanos(1), deadline));
+        assert!(deadline_reached(deadline, deadline));
+        assert!(deadline_reached(deadline + TICK_PERIOD, deadline));
     }
 }

@@ -268,6 +268,12 @@ impl MsgSender {
         Ok(())
     }
 
+    pub(crate) async fn send_close(&mut self, code: u16, reason: &'static str) -> Result<()> {
+        let frame = ws::CloseFrame { code, reason: reason.into() };
+        self.sender.send(ws::Message::Close(Some(frame))).await?;
+        Ok(())
+    }
+
     async fn send_metadata(&mut self, md: Box<MetaData>) -> Result<()> {
         let bytes = serde_json::to_vec(&md)?;
         let msg: Vec<u8> = [&[MsgType::Metadata.to_u8()], bytes.as_slice()].concat();
