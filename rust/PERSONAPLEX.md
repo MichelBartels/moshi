@@ -29,6 +29,11 @@ to serve if a warmed iteration takes 80 ms or more. A later transient deadline
 miss is logged and the global clock skips forward; it does not disconnect
 otherwise healthy sessions.
 
+At startup the backend also measures true sequence-prefill chunks of 1, 2, 4,
+and so on, up to `prefill_max_chunk_size`. It stops once a measured chunk no
+longer fits an 80 ms period. `prefill_guard_ms` reserves extra time for runtime
+jitter; both values default to 64 positions and 5 ms respectively.
+
 ## Session tickets
 
 Clients cannot join the model batch directly. A trusted website backend first
@@ -100,17 +105,22 @@ At each tick the engine:
 3. performs one batched main-transformer step and sixteen sequential
    DepFormer slices, each slice batched across all lanes;
 4. teacher-forces slices 8 through 15 with each lane's user audio;
-5. performs one lane-masked Mimi decoder batch and dispatches the results.
+5. performs one lane-masked Mimi decoder batch and dispatches the results;
+6. synchronizes live work, then uses only measured time remaining before the
+   next clock boundary for one round-robin prompt-prefill chunk.
 
 An empty lane retains its KV and RNG state unchanged. A reused lane is reset in
 the main transformer, Mimi encoder/decoder, delay ring, and both sampling RNGs.
 Input queues are bounded by `max_buffer_frames`; on overflow, the oldest frame
 is dropped so the service cannot accumulate unbounded conversational latency.
 
-Prompting also advances on the same clock. For each session the order matches
-the reference implementation: cached voice embeddings, 0.5 seconds of fixed
-silence/sine tokens, system-tagged text tokens, then another 0.5 seconds of
-silence/sine tokens. The server sends `Ready` only after this sequence.
+Prompting also advances on the same clock. Fully teacher-forced prompt
+positions are passed to the main transformer as one causal sequence, while the
+unused text output head and DepFormer are skipped. Chunks stop at the voice
+delay-cache boundary. For each session the order matches the reference
+implementation: cached voice embeddings, 0.5 seconds of fixed silence/sine
+tokens, system-tagged text tokens, then another 0.5 seconds of silence/sine
+tokens. The server sends `Ready` only after this sequence.
 
 ## Correctness checks
 
@@ -130,7 +140,8 @@ PERSONAPLEX_TEST_VOICE=/path/to/voices/NATM1.pt \
 ```
 
 The tests cover checkpoint-name translation, the reference delay-ring layout,
-the special first cached voice embedding, batch-one versus batch-N token
+the special first cached voice embedding, scalar-versus-sequence prefill
+equivalence, prompt chunk boundaries, batch-one versus batch-N token
 equivalence, inactive-lane isolation, lane reset, ticket replay and expiration,
 the five-minute session deadline, prompt tags, and missed-clock deadline
 accounting. The startup warm-up adds end-to-end checkpoint, shape, OOM, and

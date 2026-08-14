@@ -288,6 +288,7 @@ fn logits_processor(seed: u64, temperature: f64, top_k: usize) -> LogitsProcesso
     LogitsProcessor::from_sampling(seed, Sampling::TopK { k: top_k, temperature })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct LaneState {
     active: bool,
     offset: usize,
@@ -473,6 +474,90 @@ impl BatchState {
         Ok(())
     }
 
+    /// Advance one lane through a fully teacher-forced prompt chunk.
+    ///
+    /// The chunk is evaluated as a real sequence by the main transformer. It
+    /// deliberately skips the text output projection, sampling, and the
+    /// DepFormer: every text and audio target in a PersonaPlex prompt is
+    /// supplied by the caller, so those computations cannot change the KV or
+    /// delay-ring state used by the first live frame.
+    pub fn prefill_lane(&mut self, lane: usize, inputs: &[StepInput]) -> Result<usize> {
+        let batch_size = self.batch_size();
+        if lane >= batch_size || !self.lanes[lane].active {
+            candle::bail!("cannot prefill inactive lane {lane}")
+        }
+        if inputs.is_empty() {
+            return Ok(0);
+        }
+
+        let mut prepared = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            let Some(step) = self.lanes[lane].prepare(input) else { continue };
+            if !step.provided.iter().all(|provided| *provided) {
+                candle::bail!("PersonaPlex prefill input has an unforced target")
+            }
+            for stream in 0..STREAMS {
+                self.lanes[lane].provided[stream][step.model_position] = false;
+            }
+            self.lanes[lane].offset += 1;
+            prepared.push(step);
+        }
+        let steps = prepared.len();
+        if steps == 0 {
+            return Ok(0);
+        }
+
+        let mut text_ids = vec![TEXT_INITIAL_TOKEN; batch_size * steps];
+        let mut audio_ids = vec![vec![AUDIO_INITIAL_TOKEN; batch_size * steps]; AUDIO_CODEBOOKS];
+        for (position, step) in prepared.iter().enumerate() {
+            text_ids[lane * steps + position] = step.model_input[0];
+            for (codebook, ids) in audio_ids.iter_mut().enumerate() {
+                ids[lane * steps + position] = step.model_input[1 + codebook];
+            }
+        }
+
+        let device = self.model.device().clone();
+        let text_ids = Tensor::from_vec(text_ids, (batch_size, steps), &device)?;
+        let audio_ids = audio_ids
+            .into_iter()
+            .map(|tokens| Tensor::from_vec(tokens, (batch_size, steps), &device))
+            .collect::<Result<Vec<_>>>()?;
+        let token_embeddings = self.model.embed_tokens(&text_ids, &audio_ids)?;
+        let hidden_size = token_embeddings.dim(2)?;
+        let mut batch_rows = Vec::with_capacity(batch_size);
+        for batch_lane in 0..batch_size {
+            if batch_lane != lane {
+                batch_rows.push(token_embeddings.i(batch_lane..batch_lane + 1)?);
+                continue;
+            }
+            let mut positions = Vec::with_capacity(steps);
+            for (position, step) in prepared.iter().enumerate() {
+                let embedding = match step.embedding.as_ref() {
+                    Some(embedding) => {
+                        if embedding.dims3()? != (1, 1, hidden_size) {
+                            candle::bail!(
+                                "unexpected prompt embedding shape at position {position}: {:?}",
+                                embedding.shape()
+                            )
+                        }
+                        embedding.clone()
+                    }
+                    None => {
+                        token_embeddings.i((batch_lane..batch_lane + 1, position..position + 1))?
+                    }
+                };
+                positions.push(embedding);
+            }
+            batch_rows.push(Tensor::cat(&positions, 1)?);
+        }
+        let embeddings = Tensor::cat(&batch_rows, 0)?;
+        let mut active = vec![false; batch_size];
+        active[lane] = true;
+        let mask = StreamMask::new(active, &device)?;
+        self.model.prefill_embeddings(&embeddings, None, &mask)?;
+        Ok(steps)
+    }
+
     pub fn step(&mut self, inputs: &[Option<StepInput>]) -> Result<Vec<Option<StepOutput>>> {
         let batch_size = self.batch_size();
         if inputs.len() != batch_size {
@@ -602,6 +687,11 @@ pub struct PromptFrame {
     pub apply_voice_cache_after: bool,
 }
 
+pub struct PromptChunk {
+    pub inputs: Vec<StepInput>,
+    pub apply_voice_cache_after: bool,
+}
+
 pub struct PromptCursor {
     voice: Arc<VoicePrompt>,
     text_tokens: Vec<u32>,
@@ -674,6 +764,26 @@ impl PromptCursor {
                 PromptPhase::Complete => return Ok(None),
             }
         }
+    }
+
+    /// Return at most `max_frames` prompt positions, stopping at the voice
+    /// cache boundary so the caller can install that cache before preparing
+    /// any following silence or text positions.
+    pub fn next_chunk(&mut self, max_frames: usize) -> Result<PromptChunk> {
+        if max_frames == 0 {
+            candle::bail!("prompt chunk size must be greater than zero")
+        }
+        let mut inputs = Vec::with_capacity(max_frames);
+        let mut apply_voice_cache_after = false;
+        while inputs.len() < max_frames {
+            let Some(frame) = self.next_frame()? else { break };
+            inputs.push(frame.input);
+            if frame.apply_voice_cache_after {
+                apply_voice_cache_after = true;
+                break;
+            }
+        }
+        Ok(PromptChunk { inputs, apply_voice_cache_after })
     }
 }
 
@@ -781,6 +891,80 @@ mod tests {
         assert_eq!(prepared.target_position, 1);
         assert!(prepared.embedding.is_some());
         assert!(prepared.provided.into_iter().all(|provided| provided));
+        Ok(())
+    }
+
+    #[test]
+    fn prompt_chunks_stop_at_voice_cache_boundary() -> Result<()> {
+        let voice = Arc::new(VoicePrompt {
+            embeddings: Tensor::zeros((3, 1, 1, 4096), DType::F32, &Device::Cpu)?,
+            delay_cache: [[0; DELAY_CACHE_LEN]; STREAMS],
+        });
+        let mut cursor = PromptCursor::new(voice, vec![10, 11]);
+
+        let first = cursor.next_chunk(2)?;
+        assert_eq!(first.inputs.len(), 2);
+        assert!(!first.apply_voice_cache_after);
+
+        let boundary = cursor.next_chunk(8)?;
+        assert_eq!(boundary.inputs.len(), 1);
+        assert!(boundary.apply_voice_cache_after);
+
+        let after = cursor.next_chunk(8)?;
+        assert_eq!(after.inputs.len(), PROMPT_SILENCE_FRAMES + 2);
+        assert!(!after.apply_voice_cache_after);
+        Ok(())
+    }
+
+    #[test]
+    fn sequence_prefill_matches_single_position_prefill() -> Result<()> {
+        let varmap = candle_nn::VarMap::new();
+        let mut scalar = BatchState::new(tiny_model(1, &varmap)?, 1);
+        let mut chunked = BatchState::new(tiny_model(1, &varmap)?, 1);
+        let sampling = SamplingConfig { text_seed: 17, audio_seed: 23, ..Default::default() };
+        scalar.activate_lane(0, &sampling)?;
+        chunked.activate_lane(0, &sampling)?;
+
+        let prompt = (100..106).map(StepInput::text_prompt).collect::<Vec<_>>();
+        let mut scalar_positions = 0;
+        for input in &prompt {
+            scalar_positions += scalar.prefill_lane(0, std::slice::from_ref(input))?;
+        }
+        let chunked_positions = chunked.prefill_lane(0, &prompt)?;
+        assert_eq!(chunked_positions, scalar_positions);
+        assert_eq!(chunked.lanes, scalar.lanes);
+
+        for step in 0..6u32 {
+            let user = [200 + step; INPUT_AUDIO_CODEBOOKS];
+            assert_eq!(
+                chunked.step(&[Some(StepInput::live(user))])?,
+                scalar.step(&[Some(StepInput::live(user))])?
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sequence_prefill_does_not_advance_an_inactive_lane() -> Result<()> {
+        let varmap = candle_nn::VarMap::new();
+        let mut baseline = BatchState::new(tiny_model(2, &varmap)?, 2);
+        let mut prefilling = BatchState::new(tiny_model(2, &varmap)?, 2);
+        let sampling = SamplingConfig { text_seed: 29, audio_seed: 31, ..Default::default() };
+        for lane in 0..2 {
+            baseline.activate_lane(lane, &sampling)?;
+            prefilling.activate_lane(lane, &sampling)?;
+        }
+
+        let prompt = (300..306).map(StepInput::text_prompt).collect::<Vec<_>>();
+        prefilling.prefill_lane(0, &prompt)?;
+        assert_eq!(prefilling.lanes[1], baseline.lanes[1]);
+
+        for step in 0..6u32 {
+            let user = [400 + step; INPUT_AUDIO_CODEBOOKS];
+            let expected = baseline.step(&[None, Some(StepInput::live(user))])?;
+            let actual = prefilling.step(&[None, Some(StepInput::live(user))])?;
+            assert_eq!(actual[1], expected[1]);
+        }
         Ok(())
     }
 

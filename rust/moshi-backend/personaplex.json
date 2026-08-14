@@ -13,6 +13,8 @@
   "tls": true,
   "batch_size": 1,
   "max_buffer_frames": 3,
+  "prefill_max_chunk_size": 64,
+  "prefill_guard_ms": 5,
   "default_voice": "NATF0.pt",
   "default_text_prompt": "You are a wise and friendly teacher. Answer questions or provide advice in a clear and engaging way.",
   "enforce_realtime": true,

@@ -1007,19 +1007,34 @@ impl LmModel {
         conditions: Option<&crate::conditioner::Condition>,
         mask: &StreamMask,
     ) -> Result<(Tensor, Tensor)> {
-        let mut emb = embeddings.clone();
-        if let Some(conditions) = conditions {
-            match conditions {
-                crate::conditioner::Condition::AddToInput(v) => emb = emb.broadcast_add(v)?,
-            }
-        }
-        let ys = self.transformer.forward(&emb, mask)?;
+        let ys = self.prefill_embeddings(embeddings, conditions, mask)?;
         let ys = ys.apply(&self.out_norm)?;
         let logits = ys.apply(&self.text_linear)?;
         if VERBOSE.with(|v| *v) {
             println!("logits:\n{logits}");
         }
         Ok((logits, ys))
+    }
+
+    /// Advance the main transformer's KV cache from already-summed input
+    /// embeddings without computing output logits or running the DepFormer.
+    ///
+    /// This is the efficient path for fully teacher-forced prompt chunks: all
+    /// target text and audio tokens are already known, so neither output head
+    /// can affect the state needed by subsequent model positions.
+    pub fn prefill_embeddings(
+        &mut self,
+        embeddings: &Tensor,
+        conditions: Option<&crate::conditioner::Condition>,
+        mask: &StreamMask,
+    ) -> Result<Tensor> {
+        let mut emb = embeddings.clone();
+        if let Some(conditions) = conditions {
+            match conditions {
+                crate::conditioner::Condition::AddToInput(v) => emb = emb.broadcast_add(v)?,
+            }
+        }
+        self.transformer.forward(&emb, mask)
     }
 
     pub fn maybe_precompute_ca_kv(&self, ca_src: Option<CaSrc>) -> Result<Option<CaSrc>> {

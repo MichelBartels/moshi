@@ -20,6 +20,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const TICK_PERIOD: Duration = Duration::from_millis(80);
 const WARMUP_DISCARD_STEPS: usize = 2;
 const WARMUP_MEASURE_STEPS: usize = 4;
+const PREFILL_MEASURE_STEPS: usize = 2;
 const TICKET_BYTES: usize = 32;
 const TICKET_TTL: Duration = Duration::from_secs(30);
 const SESSION_DURATION: Duration = Duration::from_secs(5 * 60);
@@ -36,6 +37,14 @@ fn default_batch_size() -> usize {
 
 fn default_buffer_frames() -> usize {
     3
+}
+
+fn default_prefill_max_chunk_size() -> usize {
+    64
+}
+
+fn default_prefill_guard_ms() -> u64 {
+    5
 }
 
 fn default_voice() -> String {
@@ -75,6 +84,10 @@ pub struct Config {
     pub batch_size: usize,
     #[serde(default = "default_buffer_frames")]
     pub max_buffer_frames: usize,
+    #[serde(default = "default_prefill_max_chunk_size")]
+    pub prefill_max_chunk_size: usize,
+    #[serde(default = "default_prefill_guard_ms")]
+    pub prefill_guard_ms: u64,
     #[serde(default = "default_voice")]
     pub default_voice: String,
     #[serde(default = "default_text_prompt")]
@@ -107,6 +120,12 @@ impl Config {
         }
         if config.max_buffer_frames == 0 {
             anyhow::bail!("max_buffer_frames must be greater than zero")
+        }
+        if config.prefill_max_chunk_size == 0 {
+            anyhow::bail!("prefill_max_chunk_size must be greater than zero")
+        }
+        if Duration::from_millis(config.prefill_guard_ms) >= TICK_PERIOD {
+            anyhow::bail!("prefill_guard_ms must be less than 80")
         }
         if config.ticket_issuer_env.trim().is_empty() {
             anyhow::bail!("ticket_issuer_env must not be empty")
@@ -384,6 +403,16 @@ fn deadline_reached(now: Instant, deadline: Instant) -> bool {
 }
 
 #[derive(Debug, Clone, Copy)]
+struct PrefillTiming {
+    chunk_size: usize,
+    worst: Duration,
+}
+
+fn prefill_chunk_for_budget(profile: &[PrefillTiming], budget: Duration) -> Option<usize> {
+    profile.iter().rev().find(|timing| timing.worst <= budget).map(|timing| timing.chunk_size)
+}
+
+#[derive(Debug, Clone, Copy)]
 struct ClockTick {
     id: u64,
     skipped: u64,
@@ -432,6 +461,9 @@ struct Engine {
     device: Device,
     max_buffer_samples: usize,
     idle_warmup: bool,
+    prefill_profile: Vec<PrefillTiming>,
+    prefill_guard: Duration,
+    next_prefill_lane: usize,
 }
 
 impl Engine {
@@ -495,6 +527,9 @@ impl Engine {
             device,
             max_buffer_samples: config.max_buffer_frames * moshi::personaplex::FRAME_SIZE,
             idle_warmup: false,
+            prefill_profile: Vec::new(),
+            prefill_guard: Duration::from_millis(config.prefill_guard_ms),
+            next_prefill_lane: 0,
         };
         let timings = engine.warmup_full_batch()?;
         let fastest = timings.iter().copied().min().context("warm-up produced no timings")?;
@@ -511,6 +546,10 @@ impl Engine {
                 slowest.as_secs_f64() * 1000.,
                 config.batch_size
             )
+        }
+        engine.prefill_profile = engine.benchmark_prefill(config.prefill_max_chunk_size)?;
+        if engine.prefill_profile.is_empty() {
+            anyhow::bail!("PersonaPlex prefill benchmark produced no timings")
         }
         Ok(engine)
     }
@@ -599,6 +638,70 @@ impl Engine {
         }
         self.mimi.reset_state();
         result
+    }
+
+    /// Measure sequence-prefill kernels on the actual configured GPU and
+    /// fixed batch size. Runtime scheduling only selects chunks whose measured
+    /// worst case fits before the next global 80 ms boundary.
+    fn benchmark_prefill(&mut self, max_chunk_size: usize) -> Result<Vec<PrefillTiming>> {
+        let voice =
+            self.voices.values().next().context("no PersonaPlex voice for prefill")?.clone();
+        let sampling = moshi::personaplex::SamplingConfig::default();
+        let mut chunk_sizes = Vec::new();
+        let mut chunk_size = 1usize;
+        loop {
+            chunk_sizes.push(chunk_size);
+            if chunk_size == max_chunk_size {
+                break;
+            }
+            chunk_size = (chunk_size.saturating_mul(2)).min(max_chunk_size);
+        }
+
+        let mut profile = Vec::new();
+        for chunk_size in chunk_sizes {
+            let mut timings = Vec::with_capacity(PREFILL_MEASURE_STEPS);
+            for _ in 0..PREFILL_MEASURE_STEPS {
+                self.batch.activate_lane(0, &sampling)?;
+                let result = (|| {
+                    let mut inputs = Vec::with_capacity(chunk_size);
+                    for position in 0..chunk_size {
+                        let input = if position < voice.frames() {
+                            moshi::personaplex::StepInput::voice_embedding(
+                                voice.embedding(position)?,
+                            )
+                        } else {
+                            moshi::personaplex::StepInput::prompt_silence()
+                        };
+                        inputs.push(input);
+                    }
+                    self.device.synchronize()?;
+                    let started = Instant::now();
+                    let advanced = self.batch.prefill_lane(0, &inputs)?;
+                    self.device.synchronize()?;
+                    if advanced != chunk_size {
+                        anyhow::bail!(
+                            "prefill benchmark advanced {advanced} positions for chunk {chunk_size}"
+                        )
+                    }
+                    Ok(started.elapsed())
+                })();
+                self.batch.deactivate_lane(0)?;
+                timings.push(result?);
+            }
+            let fastest = timings.iter().copied().min().context("missing prefill timing")?;
+            let worst = timings.iter().copied().max().context("missing prefill timing")?;
+            tracing::info!(
+                chunk_size,
+                fastest_ms = fastest.as_secs_f64() * 1000.,
+                worst_ms = worst.as_secs_f64() * 1000.,
+                "PersonaPlex sequence-prefill benchmark"
+            );
+            profile.push(PrefillTiming { chunk_size, worst });
+            if worst + self.prefill_guard >= TICK_PERIOD {
+                break;
+            }
+        }
+        Ok(profile)
     }
 
     fn start_idle_warmup(&mut self) -> Result<()> {
@@ -843,7 +946,83 @@ impl Engine {
         }
     }
 
-    fn run_tick(&mut self, tick_id: u64) -> Result<()> {
+    fn next_prompting_lane(&mut self) -> Option<usize> {
+        let batch_size = self.slots.len();
+        for offset in 0..batch_size {
+            let lane = (self.next_prefill_lane + offset) % batch_size;
+            if self.slots[lane]
+                .as_ref()
+                .is_some_and(|slot| matches!(&slot.mode, SlotMode::Prompting(_)))
+            {
+                self.next_prefill_lane = (lane + 1) % batch_size;
+                return Some(lane);
+            }
+        }
+        None
+    }
+
+    fn run_prefill(&mut self, deadline: Instant) -> Result<()> {
+        let Some(lane) = self.next_prompting_lane() else { return Ok(()) };
+        let available = deadline.saturating_duration_since(Instant::now());
+        let budget = available.saturating_sub(self.prefill_guard);
+        let Some(chunk_size) = prefill_chunk_for_budget(&self.prefill_profile, budget) else {
+            return Ok(());
+        };
+
+        let chunk = {
+            let slot = self.slots[lane].as_mut().expect("prompting lane disappeared");
+            let SlotMode::Prompting(cursor) = &mut slot.mode else {
+                unreachable!("selected a non-prompting lane")
+            };
+            cursor.next_chunk(chunk_size)?
+        };
+        if chunk.inputs.is_empty() {
+            let slot = self.slots[lane].as_mut().expect("prompting lane disappeared");
+            slot.mode = SlotMode::Live;
+            let _ = slot.output.send(EngineOutput::Ready);
+            tracing::info!(
+                lane,
+                generation = slot.key.generation,
+                "PersonaPlex prompt prefill complete"
+            );
+            return Ok(());
+        }
+
+        let input_count = chunk.inputs.len();
+        let started = Instant::now();
+        let advanced = self.batch.prefill_lane(lane, &chunk.inputs)?;
+        if advanced != input_count {
+            anyhow::bail!(
+                "prompt chunk advanced {advanced} model positions for {input_count} inputs"
+            )
+        }
+        if chunk.apply_voice_cache_after {
+            let cache = {
+                let slot = self.slots[lane].as_ref().expect("prompting lane disappeared");
+                let SlotMode::Prompting(cursor) = &slot.mode else {
+                    unreachable!("prompting lane changed during prefill")
+                };
+                *cursor.voice_cache()
+            };
+            self.batch.set_voice_cache(lane, &cache)?;
+        }
+        self.device.synchronize()?;
+        let elapsed = started.elapsed();
+        if let Some(timing) =
+            self.prefill_profile.iter_mut().find(|timing| timing.chunk_size == input_count)
+        {
+            timing.worst = timing.worst.max(elapsed);
+        }
+        tracing::debug!(
+            lane,
+            positions = advanced,
+            elapsed_ms = elapsed.as_secs_f64() * 1000.,
+            "advanced PersonaPlex prompt chunk"
+        );
+        Ok(())
+    }
+
+    fn run_tick(&mut self, tick_id: u64, deadline: Instant) -> Result<()> {
         self.drain_commands();
         if self.slots.iter().all(Option::is_none) {
             if self.tickets.reserved_count() > 0 {
@@ -858,26 +1037,11 @@ impl Engine {
         let mut inputs = vec![None; batch_size];
         let mut live_mask = vec![false; batch_size];
         let mut batch_pcm = vec![0f32; batch_size * moshi::personaplex::FRAME_SIZE];
-        let mut voice_cache_after = vec![None; batch_size];
 
-        for lane in 0..batch_size {
-            let Some(slot) = self.slots[lane].as_mut() else { continue };
-            match &mut slot.mode {
-                SlotMode::Prompting(cursor) => match cursor.next_frame()? {
-                    Some(frame) => {
-                        if frame.apply_voice_cache_after {
-                            voice_cache_after[lane] = Some(*cursor.voice_cache());
-                        }
-                        inputs[lane] = Some(frame.input);
-                    }
-                    None => {
-                        slot.mode = SlotMode::Live;
-                        let _ = slot.output.send(EngineOutput::Ready);
-                    }
-                },
-                SlotMode::Live => {
-                    live_mask[lane] = true;
-                }
+        for (lane, is_live) in live_mask.iter_mut().enumerate() {
+            let Some(slot) = self.slots[lane].as_ref() else { continue };
+            if slot.is_live() {
+                *is_live = true;
             }
         }
 
@@ -920,11 +1084,6 @@ impl Engine {
         }
 
         let outputs = self.batch.step(&inputs)?;
-        for (lane, cache) in voice_cache_after.into_iter().enumerate() {
-            if let Some(cache) = cache {
-                self.batch.set_voice_cache(lane, &cache)?;
-            }
-        }
 
         let mut decode_mask = vec![false; batch_size];
         let mut decode_tokens =
@@ -976,6 +1135,8 @@ impl Engine {
                 }
             }
         }
+        self.device.synchronize()?;
+        self.run_prefill(deadline)?;
         Ok(())
     }
 
@@ -990,7 +1151,7 @@ impl Engine {
         loop {
             let tick = clock.wait();
             let started = Instant::now();
-            if let Err(error) = self.run_tick(tick.id) {
+            if let Err(error) = self.run_tick(tick.id, tick.scheduled + TICK_PERIOD) {
                 tracing::error!(tick_id = tick.id, ?error, "PersonaPlex batch tick failed");
                 self.fail_all(error.to_string());
                 for lane in 0..self.slots.len() {
@@ -1367,6 +1528,20 @@ mod tests {
         assert_eq!(late.id, 3);
         assert_eq!(late.skipped, 2);
         assert_eq!(clock.next_deadline, epoch + TICK_PERIOD * 5);
+    }
+
+    #[test]
+    fn prefill_scheduler_chooses_largest_measured_chunk_that_fits() {
+        let profile = [
+            PrefillTiming { chunk_size: 1, worst: Duration::from_millis(7) },
+            PrefillTiming { chunk_size: 2, worst: Duration::from_millis(11) },
+            PrefillTiming { chunk_size: 4, worst: Duration::from_millis(19) },
+            PrefillTiming { chunk_size: 8, worst: Duration::from_millis(34) },
+        ];
+        assert_eq!(prefill_chunk_for_budget(&profile, Duration::from_millis(6)), None);
+        assert_eq!(prefill_chunk_for_budget(&profile, Duration::from_millis(7)), Some(1));
+        assert_eq!(prefill_chunk_for_budget(&profile, Duration::from_millis(20)), Some(4));
+        assert_eq!(prefill_chunk_for_budget(&profile, Duration::from_millis(80)), Some(8));
     }
 
     #[test]
