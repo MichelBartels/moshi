@@ -4,16 +4,24 @@
 use crate::{standalone, stream_both, StandaloneArgs};
 use anyhow::{Context, Result};
 use axum::extract::ws;
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use base64ct::{Base64UrlUnpadded, Encoding};
 use candle::{Device, Tensor};
 use futures_util::StreamExt;
+use rand::RngCore;
+use sha3::{Digest, Sha3_256};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const TICK_PERIOD: Duration = Duration::from_millis(80);
 const WARMUP_DISCARD_STEPS: usize = 2;
 const WARMUP_MEASURE_STEPS: usize = 4;
+const TICKET_BYTES: usize = 32;
+const TICKET_TTL: Duration = Duration::from_secs(30);
 
 fn default_hf_repo() -> String {
     "nvidia/personaplex-7b-v1".to_string()
@@ -40,6 +48,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_ticket_issuer_env() -> String {
+    "PERSONAPLEX_ISSUER_KEY".to_string()
+}
+
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct Config {
     pub instance_name: String,
@@ -64,6 +76,10 @@ pub struct Config {
     pub default_text_prompt: String,
     #[serde(default = "default_true")]
     pub enforce_realtime: bool,
+    #[serde(default = "default_ticket_issuer_env")]
+    pub ticket_issuer_env: String,
+    #[serde(default)]
+    pub allowed_origins: Vec<String>,
 }
 
 impl Config {
@@ -86,6 +102,9 @@ impl Config {
         }
         if config.max_buffer_frames == 0 {
             anyhow::bail!("max_buffer_frames must be greater than zero")
+        }
+        if config.ticket_issuer_env.trim().is_empty() {
+            anyhow::bail!("ticket_issuer_env must not be empty")
         }
         Ok(config)
     }
@@ -177,13 +196,146 @@ enum EngineOutput {
 
 type OutputSender = tokio::sync::mpsc::UnboundedSender<EngineOutput>;
 
+type TicketHash = [u8; 32];
+
+#[derive(Clone)]
+struct TicketClaims {
+    voice: String,
+    text_prompt: String,
+    sampling: moshi::personaplex::SamplingConfig,
+}
+
+struct Reservation {
+    ticket_hash: TicketHash,
+    claims: TicketClaims,
+    expires_at: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TicketIssueError {
+    Capacity,
+    InvalidVoice,
+    ServerUnavailable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TicketRedeemError {
+    Invalid,
+    Activation(String),
+    ServerUnavailable,
+}
+
+struct TicketRegistry {
+    reservations: Vec<Option<Reservation>>,
+}
+
+impl TicketRegistry {
+    fn new(batch_size: usize) -> Self {
+        Self { reservations: (0..batch_size).map(|_| None).collect() }
+    }
+
+    fn expire(&mut self, now: Instant) -> Vec<usize> {
+        let mut expired = Vec::new();
+        for (lane, reservation) in self.reservations.iter_mut().enumerate() {
+            if reservation.as_ref().is_some_and(|reservation| now >= reservation.expires_at) {
+                *reservation = None;
+                expired.push(lane);
+            }
+        }
+        expired
+    }
+
+    fn reserve(
+        &mut self,
+        active: &[bool],
+        ticket_hash: TicketHash,
+        claims: TicketClaims,
+        now: Instant,
+    ) -> std::result::Result<usize, TicketIssueError> {
+        self.expire(now);
+        if self
+            .reservations
+            .iter()
+            .flatten()
+            .any(|reservation| reservation.ticket_hash == ticket_hash)
+        {
+            return Err(TicketIssueError::ServerUnavailable);
+        }
+        let lane = self
+            .reservations
+            .iter()
+            .zip(active)
+            .position(|(reservation, active)| reservation.is_none() && !active)
+            .ok_or(TicketIssueError::Capacity)?;
+        self.reservations[lane] =
+            Some(Reservation { ticket_hash, claims, expires_at: now + TICKET_TTL });
+        Ok(lane)
+    }
+
+    fn redeem(
+        &mut self,
+        ticket_hash: TicketHash,
+        now: Instant,
+    ) -> std::result::Result<(usize, TicketClaims), TicketRedeemError> {
+        let lane = self
+            .reservations
+            .iter()
+            .position(|reservation| {
+                reservation
+                    .as_ref()
+                    .is_some_and(|reservation| reservation.ticket_hash == ticket_hash)
+            })
+            .ok_or(TicketRedeemError::Invalid)?;
+        let reservation = self.reservations[lane].take().unwrap();
+        if now >= reservation.expires_at {
+            return Err(TicketRedeemError::Invalid);
+        }
+        Ok((lane, reservation.claims))
+    }
+
+    #[cfg(test)]
+    fn reserved_count(&self) -> usize {
+        self.reservations.iter().flatten().count()
+    }
+}
+
+fn hash_ticket(ticket: &[u8]) -> TicketHash {
+    Sha3_256::digest(ticket).into()
+}
+
+fn generate_ticket() -> (String, TicketHash) {
+    let mut raw = [0u8; TICKET_BYTES];
+    rand::rngs::OsRng.fill_bytes(&mut raw);
+    (Base64UrlUnpadded::encode_string(&raw), hash_ticket(&raw))
+}
+
+fn decode_ticket(ticket: &str) -> Option<TicketHash> {
+    let mut raw = [0u8; TICKET_BYTES];
+    let decoded = Base64UrlUnpadded::decode(ticket, &mut raw).ok()?;
+    if decoded.len() != TICKET_BYTES {
+        return None;
+    }
+    Some(hash_ticket(&raw))
+}
+
+fn secret_hash(secret: &str) -> TicketHash {
+    hash_ticket(secret.as_bytes())
+}
+
+fn constant_time_eq(left: &TicketHash, right: &TicketHash) -> bool {
+    left.iter().zip(right).fold(0u8, |difference, (left, right)| difference | (left ^ right)) == 0
+}
+
 enum Command {
-    Join {
-        voice: String,
-        text_prompt: String,
-        sampling: moshi::personaplex::SamplingConfig,
+    Reserve {
+        ticket_hash: TicketHash,
+        claims: TicketClaims,
+        response: tokio::sync::oneshot::Sender<std::result::Result<(), TicketIssueError>>,
+    },
+    Redeem {
+        ticket_hash: TicketHash,
         output: OutputSender,
-        response: tokio::sync::oneshot::Sender<std::result::Result<SessionKey, String>>,
+        response: tokio::sync::oneshot::Sender<std::result::Result<SessionKey, TicketRedeemError>>,
     },
     Audio {
         key: SessionKey,
@@ -258,6 +410,7 @@ struct Engine {
     tokenizer: sentencepiece::SentencePieceProcessor,
     voices: HashMap<String, Arc<moshi::personaplex::VoicePrompt>>,
     slots: Vec<Option<Slot>>,
+    tickets: TicketRegistry,
     generations: Vec<u64>,
     commands: std::sync::mpsc::Receiver<Command>,
     device: Device,
@@ -320,6 +473,7 @@ impl Engine {
             tokenizer,
             voices,
             slots,
+            tickets: TicketRegistry::new(config.batch_size),
             generations: vec![0; config.batch_size],
             commands,
             device,
@@ -455,26 +609,29 @@ impl Engine {
         self.slots[lane] = None;
     }
 
-    fn join(
+    fn activate_reserved(
         &mut self,
-        voice_name: String,
-        text_prompt: String,
-        sampling: moshi::personaplex::SamplingConfig,
+        lane: usize,
+        claims: TicketClaims,
         output: OutputSender,
-    ) -> std::result::Result<SessionKey, String> {
-        let lane = self
-            .slots
-            .iter()
-            .position(Option::is_none)
-            .ok_or_else(|| "no free PersonaPlex batch lanes".to_string())?;
-        let voice = self
-            .voices
-            .get(&voice_name)
-            .cloned()
-            .ok_or_else(|| format!("unknown voice '{voice_name}'"))?;
-        let text_tokens = self.encode_prompt(&text_prompt).map_err(|error| error.to_string())?;
-        self.batch.activate_lane(lane, &sampling).map_err(|error| error.to_string())?;
-        self.mimi.reset_batch_idx(lane, self.slots.len()).map_err(|error| error.to_string())?;
+    ) -> std::result::Result<SessionKey, TicketRedeemError> {
+        if self.slots.get(lane).is_none_or(Option::is_some) {
+            return Err(TicketRedeemError::Activation(
+                "reserved PersonaPlex lane is unavailable".to_string(),
+            ));
+        }
+        let voice = self.voices.get(&claims.voice).cloned().ok_or_else(|| {
+            TicketRedeemError::Activation(format!("unknown voice '{}'", claims.voice))
+        })?;
+        let text_tokens = self
+            .encode_prompt(&claims.text_prompt)
+            .map_err(|error| TicketRedeemError::Activation(error.to_string()))?;
+        self.batch
+            .activate_lane(lane, &claims.sampling)
+            .map_err(|error| TicketRedeemError::Activation(error.to_string()))?;
+        self.mimi
+            .reset_batch_idx(lane, self.slots.len())
+            .map_err(|error| TicketRedeemError::Activation(error.to_string()))?;
         self.generations[lane] = self.generations[lane].wrapping_add(1).max(1);
         let key = SessionKey { lane, generation: self.generations[lane] };
         self.slots[lane] = Some(Slot {
@@ -496,8 +653,22 @@ impl Engine {
 
     fn handle_command(&mut self, command: Command) {
         match command {
-            Command::Join { voice, text_prompt, sampling, output, response } => {
-                let result = self.join(voice, text_prompt, sampling, output);
+            Command::Reserve { ticket_hash, claims, response } => {
+                let result = if self.voices.contains_key(&claims.voice) {
+                    let active = self.slots.iter().map(Option::is_some).collect::<Vec<_>>();
+                    self.tickets.reserve(&active, ticket_hash, claims, Instant::now()).map(|lane| {
+                        tracing::info!(lane, "reserved PersonaPlex batch lane");
+                    })
+                } else {
+                    Err(TicketIssueError::InvalidVoice)
+                };
+                let _ = response.send(result);
+            }
+            Command::Redeem { ticket_hash, output, response } => {
+                let result = self
+                    .tickets
+                    .redeem(ticket_hash, Instant::now())
+                    .and_then(|(lane, claims)| self.activate_reserved(lane, claims, output));
                 let _ = response.send(result);
             }
             Command::Disconnect { key } => {
@@ -525,6 +696,9 @@ impl Engine {
     }
 
     fn drain_commands(&mut self) {
+        for lane in self.tickets.expire(Instant::now()) {
+            tracing::info!(lane, "expired PersonaPlex batch reservation");
+        }
         while let Ok(command) = self.commands.try_recv() {
             self.handle_command(command);
         }
@@ -752,10 +926,18 @@ struct Service {
     commands: std::sync::mpsc::Sender<Command>,
     default_voice: String,
     default_text_prompt: String,
+    issuer_key_hash: TicketHash,
+    allowed_origins: Arc<[String]>,
 }
 
 impl Service {
     fn new(args: &StandaloneArgs, config: &Config) -> Result<Self> {
+        let issuer_key = std::env::var(&config.ticket_issuer_env).with_context(|| {
+            format!("{} must contain the PersonaPlex ticket issuer key", config.ticket_issuer_env)
+        })?;
+        if issuer_key.len() < TICKET_BYTES {
+            anyhow::bail!("{} must contain at least 32 bytes", config.ticket_issuer_env)
+        }
         let (commands, receiver) = std::sync::mpsc::channel();
         let engine = Engine::new(args, config, receiver)?;
         let thread = std::thread::Builder::new().name("personaplex-80ms-clock".into());
@@ -764,13 +946,61 @@ impl Service {
             commands,
             default_voice: config.default_voice.clone(),
             default_text_prompt: config.default_text_prompt.clone(),
+            issuer_key_hash: secret_hash(&issuer_key),
+            allowed_origins: config.allowed_origins.clone().into(),
         })
+    }
+
+    fn issuer_authorized(&self, headers: &HeaderMap) -> bool {
+        let Some(candidate) = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "))
+        else {
+            return false;
+        };
+        constant_time_eq(&self.issuer_key_hash, &secret_hash(candidate))
+    }
+
+    fn origin_allowed(&self, headers: &HeaderMap) -> bool {
+        if self.allowed_origins.is_empty() {
+            return true;
+        }
+        headers
+            .get(header::ORIGIN)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|origin| self.allowed_origins.iter().any(|allowed| allowed == origin))
+    }
+
+    async fn issue_ticket(
+        &self,
+        claims: TicketClaims,
+    ) -> std::result::Result<String, TicketIssueError> {
+        let (ticket, ticket_hash) = generate_ticket();
+        let (response, receiver) = tokio::sync::oneshot::channel();
+        self.commands
+            .send(Command::Reserve { ticket_hash, claims, response })
+            .map_err(|_| TicketIssueError::ServerUnavailable)?;
+        receiver.await.map_err(|_| TicketIssueError::ServerUnavailable)??;
+        Ok(ticket)
+    }
+
+    async fn redeem_ticket(
+        &self,
+        ticket_hash: TicketHash,
+        output: OutputSender,
+    ) -> std::result::Result<SessionKey, TicketRedeemError> {
+        let (response, receiver) = tokio::sync::oneshot::channel();
+        self.commands
+            .send(Command::Redeem { ticket_hash, output, response })
+            .map_err(|_| TicketRedeemError::ServerUnavailable)?;
+        receiver.await.map_err(|_| TicketRedeemError::ServerUnavailable)?
     }
 }
 
 #[derive(Debug, Clone, Default, serde::Deserialize)]
-struct SessionQuery {
-    voice_prompt: Option<String>,
+struct TicketRequest {
+    voice: Option<String>,
     text_prompt: Option<String>,
     text_temperature: Option<f64>,
     text_topk: Option<usize>,
@@ -781,7 +1011,7 @@ struct SessionQuery {
     seed: Option<u64>,
 }
 
-impl SessionQuery {
+impl TicketRequest {
     fn sampling(&self) -> moshi::personaplex::SamplingConfig {
         use rand::Rng;
         let fallback = self.seed.unwrap_or_else(|| rand::thread_rng().gen());
@@ -794,6 +1024,90 @@ impl SessionQuery {
             audio_top_k: self.audio_topk.unwrap_or(250),
         }
     }
+
+    fn into_claims(self, service: &Service) -> std::result::Result<TicketClaims, &'static str> {
+        let voice = self.voice.clone().unwrap_or_else(|| service.default_voice.clone());
+        let text_prompt = self
+            .text_prompt
+            .clone()
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| service.default_text_prompt.clone());
+        if voice.len() > 128 {
+            return Err("voice is too long");
+        }
+        if text_prompt.len() > 4096 {
+            return Err("text_prompt is too long");
+        }
+        if self.text_topk == Some(0) || self.audio_topk == Some(0) {
+            return Err("top-k values must be greater than zero");
+        }
+        for temperature in [self.text_temperature, self.audio_temperature].into_iter().flatten() {
+            if !(0.01..=5.0).contains(&temperature) {
+                return Err("temperatures must be between 0.01 and 5.0");
+            }
+        }
+        let sampling = self.sampling();
+        Ok(TicketClaims { voice, text_prompt, sampling })
+    }
+}
+
+#[derive(serde::Serialize)]
+struct TicketResponse {
+    ticket: String,
+    connect_expires_at_unix_ms: u128,
+    connect_expires_in_seconds: u64,
+}
+
+#[derive(serde::Serialize)]
+struct ApiError {
+    error: &'static str,
+}
+
+fn api_error(status: StatusCode, error: &'static str) -> Response {
+    (status, [(header::CACHE_CONTROL, "no-store")], Json(ApiError { error })).into_response()
+}
+
+async fn ticket_handler(
+    axum::extract::State(service): axum::extract::State<Arc<Service>>,
+    headers: HeaderMap,
+    Json(request): Json<TicketRequest>,
+) -> Response {
+    if !service.issuer_authorized(&headers) {
+        return api_error(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let claims = match request.into_claims(&service) {
+        Ok(claims) => claims,
+        Err(error) => return api_error(StatusCode::BAD_REQUEST, error),
+    };
+    match service.issue_ticket(claims).await {
+        Ok(ticket) => {
+            let expires_at = SystemTime::now() + TICKET_TTL;
+            let connect_expires_at_unix_ms =
+                expires_at.duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
+            (
+                StatusCode::CREATED,
+                [(header::CACHE_CONTROL, "no-store")],
+                Json(TicketResponse {
+                    ticket,
+                    connect_expires_at_unix_ms,
+                    connect_expires_in_seconds: TICKET_TTL.as_secs(),
+                }),
+            )
+                .into_response()
+        }
+        Err(TicketIssueError::Capacity) => {
+            api_error(StatusCode::TOO_MANY_REQUESTS, "no PersonaPlex capacity")
+        }
+        Err(TicketIssueError::InvalidVoice) => api_error(StatusCode::BAD_REQUEST, "unknown voice"),
+        Err(TicketIssueError::ServerUnavailable) => {
+            api_error(StatusCode::SERVICE_UNAVAILABLE, "PersonaPlex is unavailable")
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct TicketQuery {
+    ticket: String,
 }
 
 async fn output_loop(
@@ -820,25 +1134,9 @@ async fn output_loop(
 async fn handle_socket(
     socket: ws::WebSocket,
     service: Arc<Service>,
-    query: SessionQuery,
+    key: SessionKey,
+    output_rx: tokio::sync::mpsc::UnboundedReceiver<EngineOutput>,
 ) -> Result<()> {
-    let (output_tx, output_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (response_tx, response_rx) = tokio::sync::oneshot::channel();
-    let voice = query.voice_prompt.clone().unwrap_or_else(|| service.default_voice.clone());
-    let text_prompt = query
-        .text_prompt
-        .clone()
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| service.default_text_prompt.clone());
-    service.commands.send(Command::Join {
-        voice,
-        text_prompt,
-        sampling: query.sampling(),
-        output: output_tx,
-        response: response_tx,
-    })?;
-    let key = response_rx.await?.map_err(anyhow::Error::msg)?;
-
     let (sender, receiver) = socket.split();
     let sender = stream_both::MsgSender::new(sender)?;
     let (pcm_tx, pcm_rx) = std::sync::mpsc::channel();
@@ -866,13 +1164,35 @@ async fn handle_socket(
 async fn stream_handler(
     ws: ws::WebSocketUpgrade,
     axum::extract::State(service): axum::extract::State<Arc<Service>>,
-    axum::extract::Query(query): axum::extract::Query<SessionQuery>,
-) -> impl axum::response::IntoResponse {
+    axum::extract::Query(query): axum::extract::Query<TicketQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if !service.origin_allowed(&headers) {
+        return api_error(StatusCode::FORBIDDEN, "origin is not allowed");
+    }
+    let Some(ticket_hash) = decode_ticket(&query.ticket) else {
+        return api_error(StatusCode::UNAUTHORIZED, "invalid or expired ticket");
+    };
+    let (output_tx, output_rx) = tokio::sync::mpsc::unbounded_channel();
+    let key = match service.redeem_ticket(ticket_hash, output_tx).await {
+        Ok(key) => key,
+        Err(TicketRedeemError::Invalid) => {
+            return api_error(StatusCode::UNAUTHORIZED, "invalid or expired ticket")
+        }
+        Err(TicketRedeemError::Activation(error)) => {
+            tracing::error!(%error, "failed to activate PersonaPlex ticket");
+            return api_error(StatusCode::SERVICE_UNAVAILABLE, "PersonaPlex is unavailable");
+        }
+        Err(TicketRedeemError::ServerUnavailable) => {
+            return api_error(StatusCode::SERVICE_UNAVAILABLE, "PersonaPlex is unavailable")
+        }
+    };
     ws.on_upgrade(move |socket| async move {
-        if let Err(error) = handle_socket(socket, service, query).await {
+        if let Err(error) = handle_socket(socket, service, key, output_rx).await {
             tracing::error!(?error, "PersonaPlex websocket failed");
         }
     })
+    .into_response()
 }
 
 pub async fn run(args: &StandaloneArgs, config: &Config) -> Result<()> {
@@ -889,6 +1209,7 @@ pub async fn run(args: &StandaloneArgs, config: &Config) -> Result<()> {
     let address = format!("{}:{}", config.addr, config.port).parse()?;
     let service = Arc::new(Service::new(args, config)?);
     let app = axum::Router::new()
+        .route("/api/session-tickets", axum::routing::post(ticket_handler))
         .route("/api/chat", axum::routing::get(stream_handler))
         .fallback_service(
             tower_http::services::ServeDir::new(&config.static_dir)
@@ -906,6 +1227,14 @@ pub async fn run(args: &StandaloneArgs, config: &Config) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn claims() -> TicketClaims {
+        TicketClaims {
+            voice: "NATF0".to_string(),
+            text_prompt: "be helpful".to_string(),
+            sampling: moshi::personaplex::SamplingConfig::default(),
+        }
+    }
 
     #[test]
     fn clock_starts_after_one_period_and_skips_missed_deadlines() {
@@ -931,5 +1260,62 @@ mod tests {
             Engine::wrap_system_prompt("<system> be helpful <system>"),
             "<system> be helpful <system>"
         );
+    }
+
+    #[test]
+    fn ticket_is_single_use_and_reserves_one_lane() {
+        let now = Instant::now();
+        let mut tickets = TicketRegistry::new(2);
+        let ticket_hash = hash_ticket(&[7; TICKET_BYTES]);
+        let lane = tickets.reserve(&[false, false], ticket_hash, claims(), now).unwrap();
+        assert_eq!(lane, 0);
+        assert_eq!(tickets.reserved_count(), 1);
+
+        let (redeemed_lane, _) = tickets.redeem(ticket_hash, now).unwrap();
+        assert_eq!(redeemed_lane, lane);
+        assert_eq!(tickets.reserved_count(), 0);
+        assert!(matches!(tickets.redeem(ticket_hash, now), Err(TicketRedeemError::Invalid)));
+    }
+
+    #[test]
+    fn expired_ticket_releases_capacity() {
+        let now = Instant::now();
+        let mut tickets = TicketRegistry::new(1);
+        let first = hash_ticket(&[1; TICKET_BYTES]);
+        tickets.reserve(&[false], first, claims(), now).unwrap();
+        assert_eq!(
+            tickets.reserve(&[false], hash_ticket(&[2; TICKET_BYTES]), claims(), now),
+            Err(TicketIssueError::Capacity)
+        );
+        assert_eq!(tickets.expire(now + TICKET_TTL), vec![0]);
+        assert_eq!(tickets.reserved_count(), 0);
+        assert!(matches!(tickets.redeem(first, now + TICKET_TTL), Err(TicketRedeemError::Invalid)));
+        tickets
+            .reserve(&[false], hash_ticket(&[2; TICKET_BYTES]), claims(), now + TICKET_TTL)
+            .unwrap();
+    }
+
+    #[test]
+    fn active_lanes_are_not_reserved() {
+        let now = Instant::now();
+        let mut tickets = TicketRegistry::new(2);
+        let lane = tickets
+            .reserve(&[true, false], hash_ticket(&[3; TICKET_BYTES]), claims(), now)
+            .unwrap();
+        assert_eq!(lane, 1);
+        assert_eq!(
+            tickets.reserve(&[true, false], hash_ticket(&[4; TICKET_BYTES]), claims(), now),
+            Err(TicketIssueError::Capacity)
+        );
+    }
+
+    #[test]
+    fn generated_ticket_round_trips_and_malformed_ticket_is_rejected() {
+        let (ticket, ticket_hash) = generate_ticket();
+        assert_eq!(ticket.len(), 43);
+        assert_eq!(decode_ticket(&ticket), Some(ticket_hash));
+        assert_eq!(decode_ticket("not-a-ticket"), None);
+        assert!(constant_time_eq(&secret_hash("correct"), &secret_hash("correct")));
+        assert!(!constant_time_eq(&secret_hash("correct"), &secret_hash("incorrect")));
     }
 }

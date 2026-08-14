@@ -14,5 +14,7 @@
   "max_buffer_frames": 3,
   "default_voice": "NATF0.pt",
   "default_text_prompt": "You are a wise and friendly teacher. Answer questions or provide advice in a clear and engaging way.",
-  "enforce_realtime": true
+  "enforce_realtime": true,
+  "ticket_issuer_env": "PERSONAPLEX_ISSUER_KEY",
+  "allowed_origins": []
 }
