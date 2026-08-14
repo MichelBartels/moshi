@@ -412,6 +412,21 @@ fn prefill_chunk_for_budget(profile: &[PrefillTiming], budget: Duration) -> Opti
     profile.iter().rev().find(|timing| timing.worst <= budget).map(|timing| timing.chunk_size)
 }
 
+fn prefill_chunk_with_live_work(
+    profile: &[PrefillTiming],
+    live_worst: Duration,
+    guard: Duration,
+) -> Option<usize> {
+    let baseline = profile.first()?.worst;
+    let guarded_budget = TICK_PERIOD.saturating_sub(guard);
+    profile
+        .iter()
+        .rev()
+        .find(|timing| live_worst + timing.worst.saturating_sub(baseline) <= guarded_budget)
+        .map(|timing| timing.chunk_size)
+        .or_else(|| (live_worst < TICK_PERIOD).then_some(1))
+}
+
 #[derive(Debug, Clone, Copy)]
 struct ClockTick {
     id: u64,
@@ -463,6 +478,7 @@ struct Engine {
     idle_warmup: bool,
     prefill_profile: Vec<PrefillTiming>,
     prefill_guard: Duration,
+    live_prefill_chunk_size: usize,
     next_prefill_lane: usize,
 }
 
@@ -529,6 +545,7 @@ impl Engine {
             idle_warmup: false,
             prefill_profile: Vec::new(),
             prefill_guard: Duration::from_millis(config.prefill_guard_ms),
+            live_prefill_chunk_size: 1,
             next_prefill_lane: 0,
         };
         let timings = engine.warmup_full_batch()?;
@@ -551,6 +568,13 @@ impl Engine {
         if engine.prefill_profile.is_empty() {
             anyhow::bail!("PersonaPlex prefill benchmark produced no timings")
         }
+        engine.live_prefill_chunk_size =
+            prefill_chunk_with_live_work(&engine.prefill_profile, slowest, engine.prefill_guard)
+                .context("no PersonaPlex prefill chunk fits with live work")?;
+        tracing::info!(
+            chunk_size = engine.live_prefill_chunk_size,
+            "selected PersonaPlex live-prefill chunk"
+        );
         Ok(engine)
     }
 
@@ -961,14 +985,11 @@ impl Engine {
         None
     }
 
-    fn run_prefill(&mut self, deadline: Instant) -> Result<()> {
-        let Some(lane) = self.next_prompting_lane() else { return Ok(()) };
-        let available = deadline.saturating_duration_since(Instant::now());
-        let budget = available.saturating_sub(self.prefill_guard);
-        let Some(chunk_size) = prefill_chunk_for_budget(&self.prefill_profile, budget) else {
-            return Ok(());
-        };
-
+    fn take_prompt_chunk(
+        &mut self,
+        chunk_size: usize,
+    ) -> Result<Option<(usize, moshi::personaplex::PromptChunk)>> {
+        let Some(lane) = self.next_prompting_lane() else { return Ok(None) };
         let chunk = {
             let slot = self.slots[lane].as_mut().expect("prompting lane disappeared");
             let SlotMode::Prompting(cursor) = &mut slot.mode else {
@@ -985,41 +1006,9 @@ impl Engine {
                 generation = slot.key.generation,
                 "PersonaPlex prompt prefill complete"
             );
-            return Ok(());
+            return Ok(None);
         }
-
-        let input_count = chunk.inputs.len();
-        let started = Instant::now();
-        let advanced = self.batch.prefill_lane(lane, &chunk.inputs)?;
-        if advanced != input_count {
-            anyhow::bail!(
-                "prompt chunk advanced {advanced} model positions for {input_count} inputs"
-            )
-        }
-        if chunk.apply_voice_cache_after {
-            let cache = {
-                let slot = self.slots[lane].as_ref().expect("prompting lane disappeared");
-                let SlotMode::Prompting(cursor) = &slot.mode else {
-                    unreachable!("prompting lane changed during prefill")
-                };
-                *cursor.voice_cache()
-            };
-            self.batch.set_voice_cache(lane, &cache)?;
-        }
-        self.device.synchronize()?;
-        let elapsed = started.elapsed();
-        if let Some(timing) =
-            self.prefill_profile.iter_mut().find(|timing| timing.chunk_size == input_count)
-        {
-            timing.worst = timing.worst.max(elapsed);
-        }
-        tracing::debug!(
-            lane,
-            positions = advanced,
-            elapsed_ms = elapsed.as_secs_f64() * 1000.,
-            "advanced PersonaPlex prompt chunk"
-        );
-        Ok(())
+        Ok(Some((lane, chunk)))
     }
 
     fn run_tick(&mut self, tick_id: u64, deadline: Instant) -> Result<()> {
@@ -1051,7 +1040,8 @@ impl Engine {
             }
         }
 
-        if live_mask.iter().any(|active| *active) {
+        let has_live = live_mask.iter().any(|active| *active);
+        if has_live {
             let pcm = Tensor::from_vec(
                 batch_pcm,
                 (batch_size, 1, moshi::personaplex::FRAME_SIZE),
@@ -1083,7 +1073,37 @@ impl Engine {
             }
         }
 
-        let outputs = self.batch.step(&inputs)?;
+        let prompt_chunk_size = if has_live {
+            Some(self.live_prefill_chunk_size)
+        } else {
+            let available = deadline.saturating_duration_since(Instant::now());
+            let budget = available.saturating_sub(self.prefill_guard);
+            prefill_chunk_for_budget(&self.prefill_profile, budget)
+        };
+        let prompt_chunk = match prompt_chunk_size {
+            Some(chunk_size) => self.take_prompt_chunk(chunk_size)?,
+            None => None,
+        };
+        let prefill = prompt_chunk.as_ref().map(|(lane, chunk)| (*lane, chunk.inputs.as_slice()));
+        let (outputs, advanced) = self.batch.step_with_prefill(&inputs, prefill)?;
+        if let Some((lane, chunk)) = prompt_chunk.as_ref() {
+            if advanced != chunk.inputs.len() {
+                anyhow::bail!(
+                    "prompt chunk advanced {advanced} model positions for {} inputs",
+                    chunk.inputs.len()
+                )
+            }
+            if chunk.apply_voice_cache_after {
+                let cache = {
+                    let slot = self.slots[*lane].as_ref().expect("prompting lane disappeared");
+                    let SlotMode::Prompting(cursor) = &slot.mode else {
+                        unreachable!("prompting lane changed during prefill")
+                    };
+                    *cursor.voice_cache()
+                };
+                self.batch.set_voice_cache(*lane, &cache)?;
+            }
+        }
 
         let mut decode_mask = vec![false; batch_size];
         let mut decode_tokens =
@@ -1136,7 +1156,17 @@ impl Engine {
             }
         }
         self.device.synchronize()?;
-        self.run_prefill(deadline)?;
+        if has_live
+            && prompt_chunk.is_some()
+            && deadline_reached(Instant::now(), deadline)
+            && self.live_prefill_chunk_size > 1
+        {
+            self.live_prefill_chunk_size /= 2;
+            tracing::warn!(
+                chunk_size = self.live_prefill_chunk_size,
+                "reduced PersonaPlex live-prefill chunk after deadline miss"
+            );
+        }
         Ok(())
     }
 
@@ -1542,6 +1572,22 @@ mod tests {
         assert_eq!(prefill_chunk_for_budget(&profile, Duration::from_millis(7)), Some(1));
         assert_eq!(prefill_chunk_for_budget(&profile, Duration::from_millis(20)), Some(4));
         assert_eq!(prefill_chunk_for_budget(&profile, Duration::from_millis(80)), Some(8));
+        assert_eq!(
+            prefill_chunk_with_live_work(
+                &profile,
+                Duration::from_millis(53),
+                Duration::from_millis(5)
+            ),
+            Some(4)
+        );
+        assert_eq!(
+            prefill_chunk_with_live_work(
+                &profile,
+                Duration::from_millis(79),
+                Duration::from_millis(5)
+            ),
+            Some(1)
+        );
     }
 
     #[test]

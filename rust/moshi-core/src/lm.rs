@@ -1008,6 +1008,12 @@ impl LmModel {
         mask: &StreamMask,
     ) -> Result<(Tensor, Tensor)> {
         let ys = self.prefill_embeddings(embeddings, conditions, mask)?;
+        self.project_transformer_output(&ys)
+    }
+
+    /// Apply the shared output normalization and text projection to selected
+    /// main-transformer positions.
+    pub fn project_transformer_output(&self, ys: &Tensor) -> Result<(Tensor, Tensor)> {
         let ys = ys.apply(&self.out_norm)?;
         let logits = ys.apply(&self.text_linear)?;
         if VERBOSE.with(|v| *v) {

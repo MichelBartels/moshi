@@ -100,15 +100,45 @@ impl ScatteredCacheBuilder {
         seq_len: usize,
         batch_mask: &[bool],
     ) -> Result<IndicesAndMask> {
+        let active_steps =
+            batch_mask.iter().map(|&active| if active { seq_len } else { 0 }).collect::<Vec<_>>();
+        self.indices_and_mask_active_steps(seq_len, &active_steps)
+    }
+
+    /// Append an active prefix of `seq_len` independently for each lane.
+    /// Inactive suffix positions are masked and repeatedly target the lane's
+    /// next cache slot without advancing its logical stream position.
+    #[allow(clippy::needless_range_loop)]
+    pub fn indices_and_mask_active_steps(
+        &mut self,
+        seq_len: usize,
+        active_steps: &[usize],
+    ) -> Result<IndicesAndMask> {
+        if active_steps.len() != self.batch_size() {
+            candle::bail!(
+                "expected {} active-step counts, got {}",
+                self.batch_size(),
+                active_steps.len()
+            )
+        }
+        if let Some((lane, steps)) =
+            active_steps.iter().copied().enumerate().find(|(_, steps)| *steps > seq_len)
+        {
+            candle::bail!("lane {lane} has {steps} active steps for sequence length {seq_len}")
+        }
         // mask shape is (b, h, t, k)
         let context = self.context;
         if self.context <= seq_len {
-            return self.indices_and_mask_abs(seq_len, batch_mask);
+            if active_steps.iter().all(|&steps| steps == 0 || steps == seq_len) {
+                let batch_mask = active_steps.iter().map(|&steps| steps > 0).collect::<Vec<_>>();
+                return self.indices_and_mask_abs(seq_len, &batch_mask);
+            }
+            candle::bail!("partial active sequences must be shorter than the KV context")
         }
         let mut attention_masks = Vec::with_capacity(self.batch_size());
         let mut cache_indices = Vec::with_capacity(self.batch_size());
-        for (batch_i, &batch_mask) in batch_mask.iter().enumerate() {
-            if !batch_mask {
+        for (batch_i, &active_steps) in active_steps.iter().enumerate() {
+            if active_steps == 0 {
                 let masks: Vec<Vec<f32>> = vec![vec![0.0; context]; seq_len];
                 let indices = vec![self.indices[batch_i] as u32; seq_len];
                 attention_masks.push(masks);
@@ -132,21 +162,27 @@ impl ScatteredCacheBuilder {
                 }
                 for seq_i in 0..seq_len {
                     let index = self.indices[batch_i];
-                    all_pos[index] = seq_i + start_pos;
                     indices.push(index as u32);
-                    self.indices[batch_i] += 1;
-                    self.positions[batch_i] += 1;
-                    if self.indices[batch_i] >= self.context {
-                        self.indices[batch_i] = 0;
+                    if seq_i < active_steps {
+                        all_pos[index] = seq_i + start_pos;
+                        self.indices[batch_i] += 1;
+                        self.positions[batch_i] += 1;
+                        if self.indices[batch_i] >= self.context {
+                            self.indices[batch_i] = 0;
+                        }
                     }
                 }
 
                 for seq_i in 0..seq_len {
-                    let my_pos = seq_i + start_pos;
-                    let mask = all_pos
-                        .iter()
-                        .map(|&pos| if pos <= my_pos { 0.0 } else { f32::NEG_INFINITY })
-                        .collect::<Vec<f32>>();
+                    let mask = if seq_i < active_steps {
+                        let my_pos = seq_i + start_pos;
+                        all_pos
+                            .iter()
+                            .map(|&pos| if pos <= my_pos { 0.0 } else { f32::NEG_INFINITY })
+                            .collect::<Vec<f32>>()
+                    } else {
+                        vec![0.0; context]
+                    };
                     masks.push(mask);
                 }
 
@@ -256,6 +292,18 @@ impl KvCache {
 mod tests {
     use super::*;
     use candle::IndexOp;
+
+    #[test]
+    fn active_prefixes_advance_each_lane_independently() -> Result<()> {
+        let mut builder = ScatteredCacheBuilder::new(3, 8, DType::F32, &Device::Cpu)?;
+        let iam = builder.indices_and_mask_active_steps(4, &[1, 3, 0])?;
+        assert_eq!(builder.positions(), &[1, 3, 0]);
+        assert_eq!(
+            iam.indices.to_vec2::<u32>()?,
+            vec![vec![0, 1, 1, 1], vec![0, 1, 2, 3], vec![0, 0, 0, 0]]
+        );
+        Ok(())
+    }
 
     #[test]
     fn test_scattered_kv_cache() -> Result<()> {

@@ -13,6 +13,7 @@ pub struct StreamTensor(Option<Tensor>);
 #[derive(Debug, Clone)]
 struct MaskInner {
     cpu: Vec<bool>,
+    active_steps: Option<Vec<usize>>,
     mask: Tensor,
 }
 
@@ -42,7 +43,17 @@ impl StreamMask {
     pub fn new(cpu: Vec<bool>, device: &Device) -> Result<Self> {
         let mask = cpu.iter().map(|&v| u8::from(v)).collect::<Vec<u8>>();
         let mask = Tensor::new(mask, device)?;
-        Ok(Self(Some(MaskInner { cpu, mask })))
+        Ok(Self(Some(MaskInner { cpu, active_steps: None, mask })))
+    }
+
+    /// Build a mask where each batch lane advances through an active prefix
+    /// of a shared sequence tensor. This is used to combine one live position
+    /// with a longer prompt-prefill sequence in a single transformer forward.
+    pub fn new_active_steps(active_steps: Vec<usize>, device: &Device) -> Result<Self> {
+        let cpu = active_steps.iter().map(|&steps| steps > 0).collect::<Vec<_>>();
+        let mask = cpu.iter().map(|&value| u8::from(value)).collect::<Vec<_>>();
+        let mask = Tensor::new(mask, device)?;
+        Ok(Self(Some(MaskInner { cpu, active_steps: Some(active_steps), mask })))
     }
 
     pub fn is_active(&self, batch_idx: usize) -> bool {
@@ -63,6 +74,10 @@ impl StreamMask {
 
     pub fn cpu(&self) -> Option<&[bool]> {
         self.0.as_ref().map(|v| v.cpu.as_slice())
+    }
+
+    pub fn active_steps(&self) -> Option<&[usize]> {
+        self.0.as_ref().and_then(|v| v.active_steps.as_deref())
     }
 }
 

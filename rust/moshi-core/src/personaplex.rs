@@ -474,48 +474,74 @@ impl BatchState {
         Ok(())
     }
 
-    /// Advance one lane through a fully teacher-forced prompt chunk.
-    ///
-    /// The chunk is evaluated as a real sequence by the main transformer. It
-    /// deliberately skips the text output projection, sampling, and the
-    /// DepFormer: every text and audio target in a PersonaPlex prompt is
-    /// supplied by the caller, so those computations cannot change the KV or
-    /// delay-ring state used by the first live frame.
-    pub fn prefill_lane(&mut self, lane: usize, inputs: &[StepInput]) -> Result<usize> {
+    /// Run one generated position per live lane and, optionally, a longer
+    /// fully teacher-forced prefix for one other lane in the same causal
+    /// transformer forward.
+    pub fn step_with_prefill(
+        &mut self,
+        inputs: &[Option<StepInput>],
+        prefill: Option<(usize, &[StepInput])>,
+    ) -> Result<(Vec<Option<StepOutput>>, usize)> {
         let batch_size = self.batch_size();
-        if lane >= batch_size || !self.lanes[lane].active {
-            candle::bail!("cannot prefill inactive lane {lane}")
+        if inputs.len() != batch_size {
+            candle::bail!("expected {batch_size} step inputs, got {}", inputs.len())
         }
-        if inputs.is_empty() {
-            return Ok(0);
+        if let Some((lane, _)) = prefill {
+            if lane >= batch_size || !self.lanes[lane].active {
+                candle::bail!("cannot prefill inactive lane {lane}")
+            }
+            if inputs[lane].is_some() {
+                candle::bail!("lane {lane} cannot generate and prefill in the same forward")
+            }
         }
 
-        let mut prepared = Vec::with_capacity(inputs.len());
-        for input in inputs {
-            let Some(step) = self.lanes[lane].prepare(input) else { continue };
-            if !step.provided.iter().all(|provided| *provided) {
-                candle::bail!("PersonaPlex prefill input has an unforced target")
+        let mut prepared = vec![Vec::new(); batch_size];
+        let mut generation_active = vec![false; batch_size];
+        for (lane, input) in inputs.iter().enumerate() {
+            let Some(input) = input else { continue };
+            if !self.lanes[lane].active {
+                candle::bail!("input provided for inactive lane {lane}")
             }
-            for stream in 0..STREAMS {
-                self.lanes[lane].provided[stream][step.model_position] = false;
+            if let Some(step) = self.lanes[lane].prepare(input) {
+                prepared[lane].push(step);
+                generation_active[lane] = true;
             }
-            self.lanes[lane].offset += 1;
-            prepared.push(step);
         }
-        let steps = prepared.len();
+
+        let mut prefilled = 0;
+        if let Some((lane, prefill_inputs)) = prefill {
+            prepared[lane].reserve(prefill_inputs.len());
+            for input in prefill_inputs {
+                let Some(step) = self.lanes[lane].prepare(input) else { continue };
+                if !step.provided.iter().all(|provided| *provided) {
+                    candle::bail!("PersonaPlex prefill input has an unforced target")
+                }
+                for stream in 0..STREAMS {
+                    self.lanes[lane].provided[stream][step.model_position] = false;
+                }
+                self.lanes[lane].offset += 1;
+                prepared[lane].push(step);
+                prefilled += 1;
+            }
+        }
+
+        let mut outputs = vec![None; batch_size];
+        let active_steps = prepared.iter().map(Vec::len).collect::<Vec<_>>();
+        let steps = active_steps.iter().copied().max().unwrap_or(0);
         if steps == 0 {
-            return Ok(0);
+            return Ok((outputs, prefilled));
         }
 
         let mut text_ids = vec![TEXT_INITIAL_TOKEN; batch_size * steps];
         let mut audio_ids = vec![vec![AUDIO_INITIAL_TOKEN; batch_size * steps]; AUDIO_CODEBOOKS];
-        for (position, step) in prepared.iter().enumerate() {
-            text_ids[lane * steps + position] = step.model_input[0];
-            for (codebook, ids) in audio_ids.iter_mut().enumerate() {
-                ids[lane * steps + position] = step.model_input[1 + codebook];
+        for (lane, lane_steps) in prepared.iter().enumerate() {
+            for (position, step) in lane_steps.iter().enumerate() {
+                text_ids[lane * steps + position] = step.model_input[0];
+                for (codebook, ids) in audio_ids.iter_mut().enumerate() {
+                    ids[lane * steps + position] = step.model_input[1 + codebook];
+                }
             }
         }
-
         let device = self.model.device().clone();
         let text_ids = Tensor::from_vec(text_ids, (batch_size, steps), &device)?;
         let audio_ids = audio_ids
@@ -525,102 +551,45 @@ impl BatchState {
         let token_embeddings = self.model.embed_tokens(&text_ids, &audio_ids)?;
         let hidden_size = token_embeddings.dim(2)?;
         let mut batch_rows = Vec::with_capacity(batch_size);
-        for batch_lane in 0..batch_size {
-            if batch_lane != lane {
-                batch_rows.push(token_embeddings.i(batch_lane..batch_lane + 1)?);
-                continue;
-            }
+        for (lane, lane_steps) in prepared.iter().enumerate() {
             let mut positions = Vec::with_capacity(steps);
-            for (position, step) in prepared.iter().enumerate() {
-                let embedding = match step.embedding.as_ref() {
+            for position in 0..steps {
+                let embedding = match lane_steps
+                    .get(position)
+                    .and_then(|step| step.embedding.as_ref())
+                {
                     Some(embedding) => {
                         if embedding.dims3()? != (1, 1, hidden_size) {
                             candle::bail!(
-                                "unexpected prompt embedding shape at position {position}: {:?}",
+                                "unexpected prompt embedding shape in lane {lane} at position {position}: {:?}",
                                 embedding.shape()
                             )
                         }
                         embedding.clone()
                     }
-                    None => {
-                        token_embeddings.i((batch_lane..batch_lane + 1, position..position + 1))?
-                    }
+                    None => token_embeddings.i((lane..lane + 1, position..position + 1))?,
                 };
                 positions.push(embedding);
             }
             batch_rows.push(Tensor::cat(&positions, 1)?);
         }
         let embeddings = Tensor::cat(&batch_rows, 0)?;
-        let mut active = vec![false; batch_size];
-        active[lane] = true;
-        let mask = StreamMask::new(active, &device)?;
-        self.model.prefill_embeddings(&embeddings, None, &mask)?;
-        Ok(steps)
-    }
+        let mask = StreamMask::new_active_steps(active_steps, &device)?;
+        let transformer_output = self.model.prefill_embeddings(&embeddings, None, &mask)?;
 
-    pub fn step(&mut self, inputs: &[Option<StepInput>]) -> Result<Vec<Option<StepOutput>>> {
-        let batch_size = self.batch_size();
-        if inputs.len() != batch_size {
-            candle::bail!("expected {batch_size} step inputs, got {}", inputs.len())
+        if !generation_active.iter().any(|active| *active) {
+            return Ok((outputs, prefilled));
         }
-
-        let mut prepared = vec![None; batch_size];
-        let mut active = vec![false; batch_size];
-        for (lane, input) in inputs.iter().enumerate() {
-            let Some(input) = input else { continue };
-            if !self.lanes[lane].active {
-                candle::bail!("input provided for inactive lane {lane}")
-            }
-            prepared[lane] = self.lanes[lane].prepare(input);
-            active[lane] = prepared[lane].is_some();
-        }
-
-        let mut outputs = vec![None; batch_size];
-        if !active.iter().any(|value| *value) {
-            return Ok(outputs);
-        }
-
-        let mut text_ids = vec![TEXT_INITIAL_TOKEN; batch_size];
-        let mut audio_ids = vec![vec![AUDIO_INITIAL_TOKEN; batch_size]; AUDIO_CODEBOOKS];
-        for (lane, prepared_step) in prepared.iter().enumerate() {
-            if let Some(step) = prepared_step.as_ref() {
-                text_ids[lane] = step.model_input[0];
-                for (codebook, ids) in audio_ids.iter_mut().enumerate() {
-                    ids[lane] = step.model_input[1 + codebook];
-                }
-            }
-        }
-        let device = self.model.device().clone();
-        let text_ids = Tensor::from_vec(text_ids, (batch_size, 1), &device)?;
-        let audio_ids = audio_ids
-            .into_iter()
-            .map(|tokens| Tensor::from_vec(tokens, (batch_size, 1), &device))
-            .collect::<Result<Vec<_>>>()?;
-        let token_embeddings = self.model.embed_tokens(&text_ids, &audio_ids)?;
-        let mut embedding_rows = Vec::with_capacity(batch_size);
-        for (lane, prepared_step) in prepared.iter().enumerate() {
-            let row = match prepared_step.as_ref().and_then(|step| step.embedding.as_ref()) {
-                Some(embedding) => {
-                    if embedding.dims3()? != (1, 1, token_embeddings.dim(2)?) {
-                        candle::bail!(
-                            "unexpected prompt embedding shape for lane {lane}: {:?}",
-                            embedding.shape()
-                        )
-                    }
-                    embedding.clone()
-                }
-                None => token_embeddings.i(lane..lane + 1)?,
-            };
-            embedding_rows.push(row)
-        }
-        let embeddings = Tensor::cat(&embedding_rows, 0)?;
-        let mask = StreamMask::new(active.clone(), &device)?;
-        let (text_logits, hidden) = self.model.forward_embeddings(&embeddings, None, &mask)?;
+        let first_positions = transformer_output.narrow(1, 0, 1)?.contiguous()?;
+        let (text_logits, hidden) = self.model.project_transformer_output(&first_positions)?;
 
         let mut selected_text = vec![TEXT_PAD_TOKEN; batch_size];
         let mut forced_audio = vec![vec![None; AUDIO_CODEBOOKS]; batch_size];
         for lane in 0..batch_size {
-            let Some(step) = prepared[lane].as_ref() else { continue };
+            if !generation_active[lane] {
+                continue;
+            }
+            let step = &prepared[lane][0];
             let sampled = self.text_logits_processors[lane].sample(&text_logits.i((lane, 0))?)?;
             selected_text[lane] = if step.provided[0] { step.target[0] } else { sampled };
             for (codebook, forced) in forced_audio[lane].iter_mut().enumerate() {
@@ -636,12 +605,15 @@ impl BatchState {
                 &selected_text,
                 &forced_audio,
                 &mut self.audio_logits_processors,
-                &active,
+                &generation_active,
             )?
             .ok_or_else(|| candle::Error::Msg("PersonaPlex model has no DepFormer".into()))?;
 
         for lane in 0..batch_size {
-            let Some(step) = prepared[lane].as_ref() else { continue };
+            if !generation_active[lane] {
+                continue;
+            }
+            let step = &prepared[lane][0];
             let lane_state = &mut self.lanes[lane];
             for stream in 0..STREAMS {
                 lane_state.provided[stream][step.model_position] = false;
@@ -669,6 +641,19 @@ impl BatchState {
             }
             lane_state.offset += 1;
         }
+        Ok((outputs, prefilled))
+    }
+
+    /// Advance one lane through a fully teacher-forced prompt chunk without
+    /// computing unused output logits or running the DepFormer.
+    pub fn prefill_lane(&mut self, lane: usize, inputs: &[StepInput]) -> Result<usize> {
+        let live_inputs = vec![None; self.batch_size()];
+        let (_, prefilled) = self.step_with_prefill(&live_inputs, Some((lane, inputs)))?;
+        Ok(prefilled)
+    }
+
+    pub fn step(&mut self, inputs: &[Option<StepInput>]) -> Result<Vec<Option<StepOutput>>> {
+        let (outputs, _) = self.step_with_prefill(inputs, None)?;
         Ok(outputs)
     }
 }
@@ -963,6 +948,31 @@ mod tests {
             let user = [400 + step; INPUT_AUDIO_CODEBOOKS];
             let expected = baseline.step(&[None, Some(StepInput::live(user))])?;
             let actual = prefilling.step(&[None, Some(StepInput::live(user))])?;
+            assert_eq!(actual[1], expected[1]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn live_generation_matches_when_another_lane_bulk_prefills() -> Result<()> {
+        let varmap = candle_nn::VarMap::new();
+        let mut baseline = BatchState::new(tiny_model(2, &varmap)?, 2);
+        let mut mixed = BatchState::new(tiny_model(2, &varmap)?, 2);
+        let sampling = SamplingConfig { text_seed: 37, audio_seed: 41, ..Default::default() };
+        for lane in 0..2 {
+            baseline.activate_lane(lane, &sampling)?;
+            mixed.activate_lane(lane, &sampling)?;
+        }
+
+        for step in 0..6u32 {
+            let user = [500 + step; INPUT_AUDIO_CODEBOOKS];
+            let prompt = (0..4)
+                .map(|position| StepInput::text_prompt(600 + step * 4 + position))
+                .collect::<Vec<_>>();
+            let expected = baseline.step(&[None, Some(StepInput::live(user))])?;
+            let (actual, advanced) = mixed
+                .step_with_prefill(&[None, Some(StepInput::live(user))], Some((0, &prompt)))?;
+            assert!(advanced > 0);
             assert_eq!(actual[1], expected[1]);
         }
         Ok(())

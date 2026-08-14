@@ -106,8 +106,9 @@ At each tick the engine:
    DepFormer slices, each slice batched across all lanes;
 4. teacher-forces slices 8 through 15 with each lane's user audio;
 5. performs one lane-masked Mimi decoder batch and dispatches the results;
-6. synchronizes live work, then uses only measured time remaining before the
-   next clock boundary for one round-robin prompt-prefill chunk.
+6. if a lane is prompting, extends that same main-transformer forward with a
+   measured 1/2/4/... prompt prefix in the prompting lane; live lanes advance
+   only their first position.
 
 An empty lane retains its KV and RNG state unchanged. A reused lane is reset in
 the main transformer, Mimi encoder/decoder, delay ring, and both sampling RNGs.
@@ -117,7 +118,9 @@ is dropped so the service cannot accumulate unbounded conversational latency.
 Prompting also advances on the same clock. Fully teacher-forced prompt
 positions are passed to the main transformer as one causal sequence, while the
 unused text output head and DepFormer are skipped. Chunks stop at the voice
-delay-cache boundary. For each session the order matches the reference
+delay-cache boundary. A live tick always advances at least one prompt position;
+larger live-prefill chunks are selected from startup timings and halve after a
+deadline miss, never below one. For each session the order matches the reference
 implementation: cached voice embeddings, 0.5 seconds of fixed silence/sine
 tokens, system-tagged text tokens, then another 0.5 seconds of silence/sine
 tokens. The server sends `Ready` only after this sequence.

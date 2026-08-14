@@ -435,16 +435,23 @@ impl StreamingTransformer {
         if !self.causal {
             candle::bail!("only causal mode is supported")
         }
-        let iam = match m.cpu() {
-            None => candle::bail!("batched-transformer expects a mask"),
-            Some(m) => self.builder.indices_and_mask(t, m)?,
+        // Capture the starting positions before the cache builder advances.
+        // Position `start + 1` preserves the established one-step streaming
+        // behavior, while `+ i` makes a bulk sequence exactly equivalent to
+        // repeated one-position forwards.
+        let start_positions = self.positions().to_vec();
+        let iam = match (m.cpu(), m.active_steps()) {
+            (None, _) => candle::bail!("batched-transformer expects a mask"),
+            (_, Some(active_steps)) => {
+                self.builder.indices_and_mask_active_steps(t, active_steps)?
+            }
+            (Some(batch_mask), None) => self.builder.indices_and_mask(t, batch_mask)?,
         };
         let rope = match self.rope {
             Some(ref rope) => {
-                let pos = self
-                    .positions()
+                let pos = start_positions
                     .iter()
-                    .map(|&v| (0..t).map(|i| (v + i) as u32).collect::<Vec<_>>())
+                    .map(|&start| (0..t).map(|i| (start + 1 + i) as u32).collect::<Vec<_>>())
                     .collect::<Vec<_>>();
                 let pos = Tensor::new(pos, xs.device())?;
                 Some(rope.rope(&pos)?)
