@@ -106,9 +106,10 @@ At each tick the engine:
    DepFormer slices, each slice batched across all lanes;
 4. teacher-forces slices 8 through 15 with each lane's user audio;
 5. performs one lane-masked Mimi decoder batch and dispatches the results;
-6. if a lane is prompting, extends that same main-transformer forward with a
-   measured 1/2/4/... prompt prefix in the prompting lane; live lanes advance
-   only their first position.
+6. if lanes are prompting, extends that same main-transformer forward with a
+   measured 1/2/4/... prompt prefix in every prompting lane; live lanes advance
+   only their first position and each prompt lane may stop at a different
+   boundary.
 
 An empty lane retains its KV and RNG state unchanged. A reused lane is reset in
 the main transformer, Mimi encoder/decoder, delay ring, and both sampling RNGs.

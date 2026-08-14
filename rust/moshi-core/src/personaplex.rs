@@ -480,18 +480,22 @@ impl BatchState {
     pub fn step_with_prefill(
         &mut self,
         inputs: &[Option<StepInput>],
-        prefill: Option<(usize, &[StepInput])>,
-    ) -> Result<(Vec<Option<StepOutput>>, usize)> {
+        prefills: &[(usize, &[StepInput])],
+    ) -> Result<(Vec<Option<StepOutput>>, Vec<usize>)> {
         let batch_size = self.batch_size();
         if inputs.len() != batch_size {
             candle::bail!("expected {batch_size} step inputs, got {}", inputs.len())
         }
-        if let Some((lane, _)) = prefill {
+        let mut has_prefill = vec![false; batch_size];
+        for &(lane, _) in prefills {
             if lane >= batch_size || !self.lanes[lane].active {
                 candle::bail!("cannot prefill inactive lane {lane}")
             }
             if inputs[lane].is_some() {
                 candle::bail!("lane {lane} cannot generate and prefill in the same forward")
+            }
+            if std::mem::replace(&mut has_prefill[lane], true) {
+                candle::bail!("lane {lane} has multiple prefill chunks")
             }
         }
 
@@ -508,8 +512,8 @@ impl BatchState {
             }
         }
 
-        let mut prefilled = 0;
-        if let Some((lane, prefill_inputs)) = prefill {
+        let mut prefilled = vec![0; batch_size];
+        for &(lane, prefill_inputs) in prefills {
             prepared[lane].reserve(prefill_inputs.len());
             for input in prefill_inputs {
                 let Some(step) = self.lanes[lane].prepare(input) else { continue };
@@ -521,7 +525,7 @@ impl BatchState {
                 }
                 self.lanes[lane].offset += 1;
                 prepared[lane].push(step);
-                prefilled += 1;
+                prefilled[lane] += 1;
             }
         }
 
@@ -648,12 +652,12 @@ impl BatchState {
     /// computing unused output logits or running the DepFormer.
     pub fn prefill_lane(&mut self, lane: usize, inputs: &[StepInput]) -> Result<usize> {
         let live_inputs = vec![None; self.batch_size()];
-        let (_, prefilled) = self.step_with_prefill(&live_inputs, Some((lane, inputs)))?;
-        Ok(prefilled)
+        let (_, prefilled) = self.step_with_prefill(&live_inputs, &[(lane, inputs)])?;
+        Ok(prefilled[lane])
     }
 
     pub fn step(&mut self, inputs: &[Option<StepInput>]) -> Result<Vec<Option<StepOutput>>> {
-        let (outputs, _) = self.step_with_prefill(inputs, None)?;
+        let (outputs, _) = self.step_with_prefill(inputs, &[])?;
         Ok(outputs)
     }
 }
@@ -970,10 +974,53 @@ mod tests {
                 .map(|position| StepInput::text_prompt(600 + step * 4 + position))
                 .collect::<Vec<_>>();
             let expected = baseline.step(&[None, Some(StepInput::live(user))])?;
-            let (actual, advanced) = mixed
-                .step_with_prefill(&[None, Some(StepInput::live(user))], Some((0, &prompt)))?;
-            assert!(advanced > 0);
+            let (actual, advanced) =
+                mixed.step_with_prefill(&[None, Some(StepInput::live(user))], &[(0, &prompt)])?;
+            assert!(advanced[0] > 0);
             assert_eq!(actual[1], expected[1]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn simultaneous_prompt_lanes_match_independent_prefills() -> Result<()> {
+        let varmap = candle_nn::VarMap::new();
+        let mut independent = BatchState::new(tiny_model(3, &varmap)?, 3);
+        let mut batched = BatchState::new(tiny_model(3, &varmap)?, 3);
+        let sampling = SamplingConfig { text_seed: 43, audio_seed: 47, ..Default::default() };
+        for lane in 0..3 {
+            independent.activate_lane(lane, &sampling)?;
+            batched.activate_lane(lane, &sampling)?;
+        }
+
+        let first = (700..706).map(StepInput::text_prompt).collect::<Vec<_>>();
+        let second = (800..804).map(StepInput::text_prompt).collect::<Vec<_>>();
+        independent.prefill_lane(0, &first)?;
+        independent.prefill_lane(1, &second)?;
+        let expected =
+            independent.step(&[None, None, Some(StepInput::live([900; INPUT_AUDIO_CODEBOOKS]))])?;
+        let (actual, advanced) = batched.step_with_prefill(
+            &[None, None, Some(StepInput::live([900; INPUT_AUDIO_CODEBOOKS]))],
+            &[(0, &first), (1, &second)],
+        )?;
+        assert_eq!(advanced, vec![5, 3, 0]);
+        assert_eq!(batched.lanes, independent.lanes);
+        assert_eq!(actual[2], expected[2]);
+
+        for step in 0..4u32 {
+            let user = [1_000 + step; INPUT_AUDIO_CODEBOOKS];
+            assert_eq!(
+                batched.step(&[
+                    Some(StepInput::live(user)),
+                    Some(StepInput::live(user)),
+                    Some(StepInput::live(user)),
+                ])?,
+                independent.step(&[
+                    Some(StepInput::live(user)),
+                    Some(StepInput::live(user)),
+                    Some(StepInput::live(user)),
+                ])?
+            );
         }
         Ok(())
     }

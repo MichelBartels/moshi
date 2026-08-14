@@ -479,7 +479,6 @@ struct Engine {
     prefill_profile: Vec<PrefillTiming>,
     prefill_guard: Duration,
     live_prefill_chunk_size: usize,
-    next_prefill_lane: usize,
 }
 
 impl Engine {
@@ -546,7 +545,6 @@ impl Engine {
             prefill_profile: Vec::new(),
             prefill_guard: Duration::from_millis(config.prefill_guard_ms),
             live_prefill_chunk_size: 1,
-            next_prefill_lane: 0,
         };
         let timings = engine.warmup_full_batch()?;
         let fastest = timings.iter().copied().min().context("warm-up produced no timings")?;
@@ -970,45 +968,43 @@ impl Engine {
         }
     }
 
-    fn next_prompting_lane(&mut self) -> Option<usize> {
-        let batch_size = self.slots.len();
-        for offset in 0..batch_size {
-            let lane = (self.next_prefill_lane + offset) % batch_size;
-            if self.slots[lane]
-                .as_ref()
-                .is_some_and(|slot| matches!(&slot.mode, SlotMode::Prompting(_)))
-            {
-                self.next_prefill_lane = (lane + 1) % batch_size;
-                return Some(lane);
-            }
-        }
-        None
-    }
-
-    fn take_prompt_chunk(
+    fn take_prompt_chunks(
         &mut self,
         chunk_size: usize,
-    ) -> Result<Option<(usize, moshi::personaplex::PromptChunk)>> {
-        let Some(lane) = self.next_prompting_lane() else { return Ok(None) };
-        let chunk = {
-            let slot = self.slots[lane].as_mut().expect("prompting lane disappeared");
-            let SlotMode::Prompting(cursor) = &mut slot.mode else {
-                unreachable!("selected a non-prompting lane")
+    ) -> Result<Vec<(usize, moshi::personaplex::PromptChunk)>> {
+        let prompting_lanes = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter_map(|(lane, slot)| {
+                slot.as_ref()
+                    .is_some_and(|slot| matches!(&slot.mode, SlotMode::Prompting(_)))
+                    .then_some(lane)
+            })
+            .collect::<Vec<_>>();
+        let mut chunks = Vec::with_capacity(prompting_lanes.len());
+        for lane in prompting_lanes {
+            let chunk = {
+                let slot = self.slots[lane].as_mut().expect("prompting lane disappeared");
+                let SlotMode::Prompting(cursor) = &mut slot.mode else {
+                    unreachable!("selected a non-prompting lane")
+                };
+                cursor.next_chunk(chunk_size)?
             };
-            cursor.next_chunk(chunk_size)?
-        };
-        if chunk.inputs.is_empty() {
-            let slot = self.slots[lane].as_mut().expect("prompting lane disappeared");
-            slot.mode = SlotMode::Live;
-            let _ = slot.output.send(EngineOutput::Ready);
-            tracing::info!(
-                lane,
-                generation = slot.key.generation,
-                "PersonaPlex prompt prefill complete"
-            );
-            return Ok(None);
+            if chunk.inputs.is_empty() {
+                let slot = self.slots[lane].as_mut().expect("prompting lane disappeared");
+                slot.mode = SlotMode::Live;
+                let _ = slot.output.send(EngineOutput::Ready);
+                tracing::info!(
+                    lane,
+                    generation = slot.key.generation,
+                    "PersonaPlex prompt prefill complete"
+                );
+            } else {
+                chunks.push((lane, chunk));
+            }
         }
-        Ok(Some((lane, chunk)))
+        Ok(chunks)
     }
 
     fn run_tick(&mut self, tick_id: u64, deadline: Instant) -> Result<()> {
@@ -1080,16 +1076,20 @@ impl Engine {
             let budget = available.saturating_sub(self.prefill_guard);
             prefill_chunk_for_budget(&self.prefill_profile, budget)
         };
-        let prompt_chunk = match prompt_chunk_size {
-            Some(chunk_size) => self.take_prompt_chunk(chunk_size)?,
-            None => None,
+        let prompt_chunks = match prompt_chunk_size {
+            Some(chunk_size) => self.take_prompt_chunks(chunk_size)?,
+            None => Vec::new(),
         };
-        let prefill = prompt_chunk.as_ref().map(|(lane, chunk)| (*lane, chunk.inputs.as_slice()));
-        let (outputs, advanced) = self.batch.step_with_prefill(&inputs, prefill)?;
-        if let Some((lane, chunk)) = prompt_chunk.as_ref() {
-            if advanced != chunk.inputs.len() {
+        let prefills = prompt_chunks
+            .iter()
+            .map(|(lane, chunk)| (*lane, chunk.inputs.as_slice()))
+            .collect::<Vec<_>>();
+        let (outputs, advanced) = self.batch.step_with_prefill(&inputs, &prefills)?;
+        for (lane, chunk) in &prompt_chunks {
+            if advanced[*lane] != chunk.inputs.len() {
                 anyhow::bail!(
-                    "prompt chunk advanced {advanced} model positions for {} inputs",
+                    "prompt lane {lane} advanced {} model positions for {} inputs",
+                    advanced[*lane],
                     chunk.inputs.len()
                 )
             }
@@ -1157,7 +1157,7 @@ impl Engine {
         }
         self.device.synchronize()?;
         if has_live
-            && prompt_chunk.is_some()
+            && !prompt_chunks.is_empty()
             && deadline_reached(Instant::now(), deadline)
             && self.live_prefill_chunk_size > 1
         {
