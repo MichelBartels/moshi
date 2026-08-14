@@ -11,6 +11,7 @@ Start from the `rust` directory:
 
 ```bash
 export HF_TOKEN=hf_...
+export PERSONAPLEX_ISSUER_KEY='at-least-32-random-bytes'
 cargo run --release --features cuda --bin moshi-backend -- \
   --config moshi-backend/personaplex.json persona-plex
 ```
@@ -26,16 +27,61 @@ tick has stable tensor and KV-cache shapes. `enforce_realtime: true` runs a
 full-batch warm-up through Mimi encode, PersonaPlex, and Mimi decode and refuses
 to serve if a warmed iteration takes 80 ms or more.
 
-The web client connects to `/api/chat`. These optional query parameters select
-the persona and sampling stream:
+## Session tickets
 
-- `voice_prompt`, for example `NATF0.pt`
+Clients cannot join the model batch directly. A trusted website backend first
+reserves a lane by calling:
+
+```text
+POST /api/session-tickets
+Authorization: Bearer $PERSONAPLEX_ISSUER_KEY
+Content-Type: application/json
+```
+
+The JSON body accepts these optional fields:
+
+- `voice`, for example `NATF0.pt`
 - `text_prompt`
 - `text_temperature` and `text_topk`
 - `audio_temperature` and `audio_topk`
 - `seed`, or independent `text_seed` and `audio_seed`
 
-Configuration defaults are used when voice or text parameters are omitted.
+Configuration defaults are used when voice or text parameters are omitted. The
+response contains an opaque ticket that expires after 30 seconds and a fixed
+`session_duration_seconds` value of 300. The website backend constructs
+`wss://<public-host>/api/chat?ticket=<ticket>` and gives that URL to the browser.
+
+The ticket reserves one batch lane, is consumed atomically before the WebSocket
+upgrade, and cannot be replayed. An unused ticket releases its reservation on
+expiration. Every redeemed session is closed and its lane reset five minutes
+after redemption. The raw issuer key and ticket values are never logged.
+
+Set `allowed_origins` to the exact website origins permitted to make WebSocket
+upgrades. An empty list is intended only for development.
+
+## Cloudflare Tunnel
+
+For a named Cloudflare Tunnel, terminate public TLS at Cloudflare and keep the
+Rust listener private:
+
+```json
+{
+  "addr": "127.0.0.1",
+  "port": 8998,
+  "tls": false
+}
+```
+
+Route the public hostname to `http://127.0.0.1:8998`. No public Vast port or
+origin certificate is then required. A temporary end-to-end test can use:
+
+```bash
+cloudflared tunnel --url http://127.0.0.1:8998
+```
+
+Quick Tunnels are for testing; use a named tunnel and persistent hostname in
+production. If `tls` remains true, the backend retains its standalone
+self-signed HTTPS behavior.
 
 ## One synchronous clock
 
@@ -44,7 +90,7 @@ one monotonic 80 ms clock. There are no per-client inference loops.
 
 At each tick the engine:
 
-1. applies queued joins, audio, and disconnects;
+1. applies queued ticket reservations, redemptions, audio, and disconnects;
 2. builds one fixed-size, lane-masked Mimi encoder batch;
 3. performs one batched main-transformer step and sixteen sequential
    DepFormer slices, each slice batched across all lanes;
@@ -80,6 +126,7 @@ PERSONAPLEX_TEST_VOICE=/path/to/voices/NATM1.pt \
 
 The tests cover checkpoint-name translation, the reference delay-ring layout,
 the special first cached voice embedding, batch-one versus batch-N token
-equivalence, inactive-lane isolation, lane reset, prompt tags, and missed-clock
-deadline accounting. The startup warm-up adds end-to-end checkpoint, shape,
-OOM, and real-time validation on the deployment GPU.
+equivalence, inactive-lane isolation, lane reset, ticket replay and expiration,
+the five-minute session deadline, prompt tags, and missed-clock deadline
+accounting. The startup warm-up adds end-to-end checkpoint, shape, OOM, and
+real-time validation on the deployment GPU.

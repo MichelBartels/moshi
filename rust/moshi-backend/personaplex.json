@@ -10,6 +10,7 @@
   "cert_dir": ".",
   "addr": "0.0.0.0",
   "port": 8998,
+  "tls": true,
   "batch_size": 1,
   "max_buffer_frames": 3,
   "default_voice": "NATF0.pt",

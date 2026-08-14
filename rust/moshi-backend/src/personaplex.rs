@@ -68,6 +68,8 @@ pub struct Config {
     pub cert_dir: String,
     pub addr: String,
     pub port: u16,
+    #[serde(default = "default_true")]
+    pub tls: bool,
     #[serde(default = "default_batch_size")]
     pub batch_size: usize,
     #[serde(default = "default_buffer_frames")]
@@ -1236,18 +1238,17 @@ async fn stream_handler(
 }
 
 pub async fn run(args: &StandaloneArgs, config: &Config) -> Result<()> {
-    std::fs::create_dir_all(&config.cert_dir)?;
-    let cert = config.cert_file("cert.pem");
-    let key = config.cert_file("key.pem");
-    if !cert.exists() || !key.exists() {
-        let rcgen::CertifiedKey { cert: generated, key_pair } =
-            rcgen::generate_simple_self_signed(vec!["localhost".to_string()])?;
-        std::fs::write(&cert, generated.pem())?;
-        std::fs::write(&key, key_pair.serialize_pem())?;
-    }
-    let tls = axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key).await?;
     let address = format!("{}:{}", config.addr, config.port).parse()?;
     let service = Arc::new(Service::new(args, config)?);
+    let trace_layer = tower_http::trace::TraceLayer::new_for_http().make_span_with(
+        |request: &axum::http::Request<axum::body::Body>| {
+            tracing::debug_span!(
+                "http_request",
+                method = %request.method(),
+                path = %request.uri().path()
+            )
+        },
+    );
     let app = axum::Router::new()
         .route("/api/session-tickets", axum::routing::post(ticket_handler))
         .route("/api/chat", axum::routing::get(stream_handler))
@@ -1255,12 +1256,25 @@ pub async fn run(args: &StandaloneArgs, config: &Config) -> Result<()> {
             tower_http::services::ServeDir::new(&config.static_dir)
                 .append_index_html_on_directories(true),
         )
-        .layer(tower::ServiceBuilder::new().layer(tower_http::trace::TraceLayer::new_for_http()))
+        .layer(tower::ServiceBuilder::new().layer(trace_layer))
         .with_state(service);
-    tracing::info!(%address, batch_size = config.batch_size, "PersonaPlex listening");
-    axum_server::bind_rustls(address, tls)
-        .serve(app.into_make_service_with_connect_info::<std::net::SocketAddr>())
-        .await?;
+    let make_service = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
+    tracing::info!(%address, tls = config.tls, batch_size = config.batch_size, "PersonaPlex listening");
+    if config.tls {
+        std::fs::create_dir_all(&config.cert_dir)?;
+        let cert = config.cert_file("cert.pem");
+        let key = config.cert_file("key.pem");
+        if !cert.exists() || !key.exists() {
+            let rcgen::CertifiedKey { cert: generated, key_pair } =
+                rcgen::generate_simple_self_signed(vec!["localhost".to_string()])?;
+            std::fs::write(&cert, generated.pem())?;
+            std::fs::write(&key, key_pair.serialize_pem())?;
+        }
+        let tls = axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key).await?;
+        axum_server::bind_rustls(address, tls).serve(make_service).await?;
+    } else {
+        axum_server::bind(address).serve(make_service).await?;
+    }
     Ok(())
 }
 

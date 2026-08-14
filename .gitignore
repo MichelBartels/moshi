@@ -183,5 +183,6 @@ client/node_modules
 timings.json
 mlx-trace.json
 /scripts/token.txt
+CLOUDFLARE_TUNNEL_TOKEN
 uv.lock
 tts-outputs
